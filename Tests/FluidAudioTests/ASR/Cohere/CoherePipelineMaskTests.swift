@@ -213,6 +213,111 @@ final class CoherePipelineMaskTests: XCTestCase {
         XCTAssertEqual(CoherePipeline.maxExtent(shape: [1, 8, 108, 128], shapeConstraint: nil, dimension: 2), 108)
     }
 
+    func testDecoderLayerCountFromCacheInputs() {
+        let legacy = (0..<8).flatMap { ["k_cache_\($0)", "v_cache_\($0)"] } + ["input_id", "attention_mask"]
+        XCTAssertEqual(CoherePipeline.decoderLayerCount(inputNames: legacy), 8)
+        let nano = [
+            "v_cache_3", "k_cache_0", "k_cache_1", "k_cache_2", "k_cache_3", "v_cache_0", "v_cache_1", "v_cache_2",
+        ]
+        XCTAssertEqual(CoherePipeline.decoderLayerCount(inputNames: nano), 4)
+        // A layer without both halves ends the count; no caches means zero.
+        XCTAssertEqual(CoherePipeline.decoderLayerCount(inputNames: ["k_cache_0", "v_cache_0", "k_cache_1"]), 1)
+        XCTAssertEqual(CoherePipeline.decoderLayerCount(inputNames: ["input_id"]), 0)
+    }
+
+    func testTranscribe2ReposShipOnlyTheV3DecoderWhateverTheVariant() {
+        // The 2.0 repos download the v2 encoder plus the word timestamp heads by default;
+        // "base" is the plain encoder set, and the 03-2026 decoder variants do not apply.
+        let timestamps = ModelNames.CohereTranscribe.requiredModelsWithWordTimestamps
+        XCTAssertEqual(
+            timestamps,
+            [
+                "cohere_encoder_v3.mlmodelc", "cohere_decoder_cache_external_v4.mlmodelc", "vocab.json",
+                "cohere_alignment_head.mlmodelc", "alignment_tokenizer.json",
+            ])
+        for variant in [nil, "v1", "v2", "v3"] {
+            XCTAssertEqual(
+                ModelNames.getRequiredModelNames(for: .cohereTranscribe2NanoCoreml, variant: variant),
+                timestamps, "variant \(variant ?? "nil")")
+            XCTAssertEqual(
+                ModelNames.getRequiredModelNames(for: .cohereTranscribe2Coreml, variant: variant),
+                timestamps, "variant \(variant ?? "nil")")
+        }
+        XCTAssertEqual(
+            ModelNames.getRequiredModelNames(for: .cohereTranscribe2NanoCoreml, variant: "base"),
+            ModelNames.CohereTranscribe.requiredModels)
+        XCTAssertFalse(ModelNames.CohereTranscribe.requiredModels.contains("cohere_alignment_head.mlmodelc"))
+        // The 03-2026 repo has no heads and keeps its decoder variants.
+        XCTAssertEqual(
+            ModelNames.getRequiredModelNames(for: .cohereTranscribeCoreml, variant: nil),
+            ModelNames.CohereTranscribe.requiredModels)
+    }
+
+    func testDecoderVariantDefaultsPerCheckpointAndV4IsStatic() {
+        // 2.0 repos ship the `x * x` re-export as v4 (#1242); 03-2026 keeps v3.
+        XCTAssertEqual(CohereAsrConfig.Model.transcribe2Nano.defaultDecoderVariant, .v4)
+        XCTAssertEqual(CohereAsrConfig.Model.transcribe2.defaultDecoderVariant, .v4)
+        XCTAssertEqual(CohereAsrConfig.Model.transcribeMarch2026.defaultDecoderVariant, .v3)
+        XCTAssertEqual(CoherePipeline.DecoderVariant.v4.compiledFileName, "cohere_decoder_cache_external_v4.mlmodelc")
+        XCTAssertTrue(CoherePipeline.DecoderVariant.v4.usesStaticSelfMask)
+        XCTAssertEqual(ModelNames.CohereTranscribe.encoderV3CompiledFile, "cohere_encoder_v3.mlmodelc")
+    }
+
+    // MARK: - Mask fill, logits copy and argmax helpers behind the decode loop
+
+    func testIncrementalUnmaskMatchesTheMaskBuilderAtEveryStep() throws {
+        for dtype in [MLMultiArrayDataType.float16, .float32] {
+            let length = 12
+            let live = try MLMultiArray(shape: [1, 1, 1, NSNumber(value: length)], dataType: dtype)
+            CoherePipeline.fill(live, range: 0..<length, with: CoherePipeline.maskedValue)
+            for step in 0..<length {
+                CoherePipeline.fill(live, range: step..<(step + 1), with: 0)
+                let built = try CoherePipeline.buildSelfAttentionMask(
+                    step: step, length: length, useStatic: true, dtype: dtype)
+                for i in 0..<length {
+                    XCTAssertEqual(live[i].floatValue, built[i].floatValue, "dtype \(dtype) step \(step) slot \(i)")
+                }
+            }
+        }
+        // An empty range is a no-op.
+        let mask = try MLMultiArray(shape: [1, 1, 1, 4], dataType: .float32)
+        CoherePipeline.zeroFill(mask)
+        CoherePipeline.fill(mask, range: 2..<2, with: CoherePipeline.maskedValue)
+        XCTAssertEqual((0..<4).map { mask[$0].floatValue }, [0, 0, 0, 0])
+    }
+
+    func testFloat16BitsRoundTrip() {
+        XCTAssertEqual(CoherePipeline.float16Bits(0), 0)
+        XCTAssertEqual(CoherePipeline.float16Bits(1.0), 0x3C00)
+        XCTAssertEqual(CoherePipeline.float16Bits(-1.0e4), 0xF0E2)
+    }
+
+    func testCopyLogitsFloat32ReusesTheBufferAndWidensFloat16() throws {
+        let values: [Float] = [-3.5, 0, 0.25, 7, -1.0e4]
+        let f32 = try MLMultiArray(shape: [NSNumber(value: values.count)], dataType: .float32)
+        let f16 = try MLMultiArray(shape: [NSNumber(value: values.count)], dataType: .float16)
+        for (i, v) in values.enumerated() {
+            f32[i] = NSNumber(value: v)
+            f16[i] = NSNumber(value: v)
+        }
+        var out: [Float] = []
+        CoherePipeline.copyLogitsFloat32(f32, into: &out)
+        XCTAssertEqual(out, values)
+        out.withUnsafeMutableBufferPointer { $0[0] = 99 }
+        CoherePipeline.copyLogitsFloat32(f16, into: &out)
+        XCTAssertEqual(out.count, values.count)
+        for (o, v) in zip(out, values) { XCTAssertEqual(o, v, accuracy: 1e-3) }
+    }
+
+    func testArgmaxPointerAndArrayAgree() {
+        let logits: [Float] = [0.5, 2, 2, -1, 1.5]
+        XCTAssertEqual(CoherePipeline.argmax(logits), 1)
+        logits.withUnsafeBufferPointer { buf in
+            XCTAssertEqual(CoherePipeline.argmax(buf.baseAddress!, count: buf.count), 1)
+        }
+        XCTAssertEqual(CoherePipeline.argmax([]), 0)
+    }
+
     func testRequiredModelsFollowDecoderVariant() {
         XCTAssertEqual(
             ModelNames.getRequiredModelNames(for: .cohereTranscribeCoreml, variant: nil),
@@ -223,5 +328,31 @@ final class CoherePipelineMaskTests: XCTestCase {
         XCTAssertEqual(
             ModelNames.getRequiredModelNames(for: .cohereTranscribeCoreml, variant: "v1"),
             ModelNames.CohereTranscribe.requiredModelsLegacy)
+    }
+
+    func testIOSurfaceCachesHaveExpectedShapeTypeAndPixelBuffer() throws {
+        #if canImport(CoreVideo)
+        let caches = try XCTUnwrap(
+            CoherePipeline.makeIOSurfaceCaches(count: 4, kvHeads: 4, cacheLength: 256, headDim: 128, zero: true))
+        XCTAssertEqual(caches.count, 4)
+        for cache in caches {
+            XCTAssertEqual(cache.shape.map(\.intValue), [1, 4, 256, 128])
+            XCTAssertEqual(cache.dataType, .float16)
+            let pixelBuffer = try XCTUnwrap(cache.pixelBuffer)
+            // IOSurface-backed, so Core ML can use it as an output backing without a copy.
+            XCTAssertNotNil(CVPixelBufferGetIOSurface(pixelBuffer))
+            // 128 half floats per row is 256 bytes: no row padding, so the array is contiguous.
+            XCTAssertEqual(cache.strides.map(\.intValue), [4 * 256 * 128, 256 * 128, 128, 1])
+        }
+        // `zero: true` really zeroes the bank (reading the pixel buffer here is fine for a test array).
+        let probe = try XCTUnwrap(caches.first?.pixelBuffer)
+        CVPixelBufferLockBaseAddress(probe, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(probe, .readOnly) }
+        let base = try XCTUnwrap(CVPixelBufferGetBaseAddress(probe))
+        let bytes = CVPixelBufferGetBytesPerRow(probe) * CVPixelBufferGetHeight(probe)
+        let buffer = UnsafeRawBufferPointer(start: base, count: bytes)
+        XCTAssertEqual(bytes, 4 * 256 * 128 * 2)
+        XCTAssertTrue(buffer.allSatisfy { $0 == 0 })
+        #endif
     }
 }

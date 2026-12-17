@@ -24,6 +24,11 @@ The paper introduces a dynamic programming algorithm for CTC-based keyword spott
 
 Both approaches achieve identical 99.4% accuracy. Approach 1 is faster but only works with TDT-CTC-110M because that model has a built-in CTC head. Approach 2 works with any TDT model but loads a separate CTC encoder.
 
+Both CTC models are English-only. For other languages, v3-family models (v3, Ultra, Redux, ...) can bias
+decoding directly, without a CTC model: `await asrManager.setCustomVocabulary([CustomVocabularyTerm(text: "Giano")])`.
+This applies the Nemotron engine (`NemotronVocabularyBias`, see [NemotronMultilingual.md](NemotronMultilingual.md))
+to the joint's top-64 logits in the greedy decode; like there, an over-fire cannot be undone.
+
 ## Optional preflight for transcript-only consumers
 
 A prepared `VocabularyBoostingSession` can check whether a transcript has any
@@ -485,6 +490,21 @@ let vocabulary = CustomVocabularyContext(terms: [
 - The rescorer checks similarity against both the canonical term and all aliases
 - When a match is found (via canonical or alias), the **canonical form** is used in the output
 - Aliases are useful for terms with accented characters, hyphens, or common ASR mishearings
+
+#### Vocabulary file fields
+
+`CustomVocabularyContext.load(from:)` (and the CLI's `--custom-vocab`) reads a JSON file. Not every field is read by every path (#1193):
+
+| Field | CTC rescoring (`VocabularyBoostingSession`, `configureVocabularyBoosting`, CLI) | Decode-time bias (`setCustomVocabulary`) |
+|---|---|---|
+| `terms[].text`, `terms[].aliases` | yes | yes |
+| `terms[].weight` | no | yes: the boost; 0 or less turns the term off, above 6.0 falls back to the default 4.5 |
+| `terms[].minSimilarity` | yes: replaces the vocabulary's value for that term | no |
+| `terms[].ctcTokenIds` | yes: used as given instead of tokenizing `text` | no |
+| `minSimilarity` | yes: a floor, so it raises a lower override or size default | no |
+| `minTermLength` (default 3) | yes: shorter terms are skipped | no |
+
+`alpha`, `minCtcScore` and `minCombinedConfidence` are decoded but no path reads them today.
 
 ## Frame-Level Scoring Details
 
