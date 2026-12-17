@@ -786,13 +786,23 @@ struct ChunkProcessor {
         self.init(sampleSource: ArrayAudioSampleSource(samples: audioSamples), reuse: reuse)
     }
 
+    static func phraseSeed(_ initial: PhraseMatcher, before frame: Int, in tokens: [TokenWindow]) -> PhraseMatcher {
+        var matcher = initial
+        for item in tokens where item.timestamp < frame {
+            matcher.accept(item.token)
+        }
+        return matcher
+    }
+
     func process(
         using manager: AsrManager,
         startTime: Date,
         progressHandler: ((Double) async -> Void)? = nil,
         language: Language? = nil
     ) async throws -> ASRResult {
-        let requestedConcurrency = max(1, await manager.parallelChunkConcurrency)
+        let initial = PhraseMatcher.initial
+        var history: [TokenWindow] = []
+        let requestedConcurrency = initial == nil ? max(1, await manager.parallelChunkConcurrency) : 1
         let workers = await makeWorkerPool(using: manager, count: requestedConcurrency) ?? [manager]
         let decoderLayers = await manager.decoderLayerCount
         let maxModelSamples = self.maxModelSamples
@@ -805,7 +815,7 @@ struct ChunkProcessor {
 
         // Dual-decode opt-in (only effective for v3 + no-mel; other paths
         // are not changed by the flag).
-        if dualDecodeArbitration, !melChunkContext, modelVersion?.isV3Family == true {
+        if initial == nil, dualDecodeArbitration, !melChunkContext, modelVersion?.isV3Family == true {
             return try await processWithDualDecodeArbitration(
                 using: manager,
                 workers: workers,
@@ -862,6 +872,21 @@ struct ChunkProcessor {
         // `chunkOutputs` for the seam timing rule in the merge.
         let chunkWindows = plan.map(\.frames)
         let seamTimingRealignment = await manager.seamTimingRealignment
+        let vocabulary = await manager.vocabulary
+        let spliceSafeTokenIds = Self.spliceSafeTokenIds(vocabulary: vocabulary, modelVersion: modelVersion)
+        let caseVariantIds = Self.caseVariantCanonicalIds(vocabulary: vocabulary)
+        let punctuationTokenIds = Self.punctuationTokenIds(vocabulary: vocabulary)
+
+        func merging(_ previous: [TokenWindow], with chunk: [TokenWindow], index: Int) -> [TokenWindow] {
+            guard index > 0 else { return chunk }
+            return mergeChunks(
+                previous, chunk, spliceSafeTokenIds: spliceSafeTokenIds, caseVariantIds: caseVariantIds,
+                punctuationTokenIds: punctuationTokenIds,
+                seam: seamTimingRealignment
+                    ? SeamWindows(left: chunkWindows[index - 1], right: chunkWindows[index]) : nil
+            )
+        }
+
         var availableWorkers = Array(workers.indices)
         var inFlight = 0
 
@@ -871,6 +896,9 @@ struct ChunkProcessor {
             guard inFlight > 0 else { return }
             guard let finished = try await group.next() else { return }
             chunkOutputs[finished.index] = finished.tokens
+            if initial != nil {
+                history = merging(history, with: finished.tokens, index: finished.index)
+            }
             availableWorkers.append(finished.workerIndex)
             inFlight -= 1
             let window = chunkWindows[finished.index]
@@ -896,28 +924,30 @@ struct ChunkProcessor {
                 let workerIndex = availableWorkers.removeFirst()
                 let worker = workers[workerIndex]
 
+                let seed = initial.map { Self.phraseSeed($0, before: window.frames.decodeStart, in: history) }
                 group.addTask {
                     let (windowTokens, windowTimestamps, windowConfidences, windowDurations) =
-                        try await Self
-                        .transcribeChunk(
-                            samples: chunkSamplesArray,
-                            contextSamples: window.contextSamples,
-                            chunkStart: window.chunkStartOffset,
-                            isLastChunk: window.isLastChunk,
-                            flushPendingTokens: Self.flushesPendingTokens(
+                        try await PhraseMatcher.$initial.withValue(seed) {
+                            try await Self.transcribeChunk(
+                                samples: chunkSamplesArray,
+                                contextSamples: window.contextSamples,
+                                chunkStart: window.chunkStartOffset,
                                 isLastChunk: window.isLastChunk,
-                                modelVersion: modelVersion,
-                                quietTail: flushRmsThreshold.map {
-                                    Self.hasQuietTail(chunkSamplesArray, rmsThreshold: $0)
-                                } ?? false),
-                            using: worker,
-                            decoderLayers: decoderLayers,
-                            maxModelSamples: maxModelSamples,
-                            language: language,
-                            emitTokensAfterFrame: window.emitTokensAfterFrame,
-                            initialTimeIndexOverride: window.emitTokensAfterFrame == nil ? nil : 0,
-                            reuse: reuse
-                        )
+                                flushPendingTokens: Self.flushesPendingTokens(
+                                    isLastChunk: window.isLastChunk,
+                                    modelVersion: modelVersion,
+                                    quietTail: flushRmsThreshold.map {
+                                        Self.hasQuietTail(chunkSamplesArray, rmsThreshold: $0)
+                                    } ?? false),
+                                using: worker,
+                                decoderLayers: decoderLayers,
+                                maxModelSamples: maxModelSamples,
+                                language: language,
+                                emitTokensAfterFrame: window.emitTokensAfterFrame,
+                                initialTimeIndexOverride: window.emitTokensAfterFrame == nil ? nil : 0,
+                                reuse: reuse
+                            )
+                        }
 
                     guard
                         windowTokens.count == windowTimestamps.count
@@ -972,20 +1002,12 @@ struct ChunkProcessor {
         }
 
         if orderedChunkOutputs.count > 1 {
-            let vocabulary = await manager.vocabulary
-            let spliceSafeTokenIds = Self.spliceSafeTokenIds(vocabulary: vocabulary, modelVersion: modelVersion)
-            let caseVariantIds = Self.caseVariantCanonicalIds(vocabulary: vocabulary)
-            let punctuationTokenIds = Self.punctuationTokenIds(vocabulary: vocabulary)
-            for (index, chunk) in orderedChunkOutputs.enumerated().dropFirst() {
-                mergedTokens = mergeChunks(
-                    mergedTokens,
-                    chunk,
-                    spliceSafeTokenIds: spliceSafeTokenIds,
-                    caseVariantIds: caseVariantIds,
-                    punctuationTokenIds: punctuationTokenIds,
-                    seam: seamTimingRealignment
-                        ? SeamWindows(left: chunkWindows[index - 1], right: chunkWindows[index]) : nil
-                )
+            if initial != nil {
+                mergedTokens = history
+            } else {
+                for (index, chunk) in orderedChunkOutputs.enumerated().dropFirst() {
+                    mergedTokens = merging(mergedTokens, with: chunk, index: index)
+                }
             }
             // The pairwise merges above already yield tokens in linear (text)
             // order. Do NOT re-sort by timestamp: frame timestamps are coarse
@@ -1009,8 +1031,6 @@ struct ChunkProcessor {
         // (issue #758) — see "Post-Merge Repair Passes" in
         // Documentation/ASR/LongTranscription.md.
         if orderedChunkOutputs.count > 1, !mergedTokens.isEmpty, await manager.seamGapRepair {
-            let vocabulary = await manager.vocabulary
-            let spliceSafeTokenIds = Self.spliceSafeTokenIds(vocabulary: vocabulary, modelVersion: modelVersion)
             let minGapSeconds = await manager.seamGapRepairMinGapSeconds
             // Already measured for the pause-ending flush gate on the V3 family.
             let speechRmsThreshold = try flushRmsThreshold ?? adaptiveSpeechRmsThreshold()
@@ -2280,9 +2300,10 @@ struct ChunkProcessor {
                     }
                     let workerIndex = availableWorkers.removeFirst()
                     let worker = workers[workerIndex]
+                    let history = working
                     group.addTask {
                         let recovered = try await Self.recoverSeamGap(
-                            probe,
+                            probe, history: history,
                             using: worker,
                             decoderLayers: decoderLayers,
                             maxModelSamples: maxModelSamples,
@@ -2320,7 +2341,7 @@ struct ChunkProcessor {
     /// Decode one probe's placements in order and return the first confident
     /// splice candidate (empty when every placement yields nothing).
     private static func recoverSeamGap(
-        _ probe: SeamGapProbe,
+        _ probe: SeamGapProbe, history: [TokenWindow],
         using manager: AsrManager,
         decoderLayers: Int,
         maxModelSamples: Int,
@@ -2330,18 +2351,23 @@ struct ChunkProcessor {
         reuse: BatchWindowReuseCache?
     ) async throws -> [TokenWindow] {
         for placement in probe.placements {
+            let seed = PhraseMatcher.initial.map {
+                phraseSeed($0, before: placement.start / ASRConstants.samplesPerEncoderFrame, in: history)
+            }
             let (windowTokens, windowTimestamps, windowConfidences, windowDurations) =
-                try await transcribeChunk(
-                    samples: placement.audio,
-                    contextSamples: 0,
-                    chunkStart: placement.start,
-                    isLastChunk: placement.isLastChunk,
-                    using: manager,
-                    decoderLayers: decoderLayers,
-                    maxModelSamples: maxModelSamples,
-                    language: language,
-                    reuse: reuse
-                )
+                try await PhraseMatcher.$initial.withValue(seed) {
+                    try await transcribeChunk(
+                        samples: placement.audio,
+                        contextSamples: 0,
+                        chunkStart: placement.start,
+                        isLastChunk: placement.isLastChunk,
+                        using: manager,
+                        decoderLayers: decoderLayers,
+                        maxModelSamples: maxModelSamples,
+                        language: language,
+                        reuse: reuse
+                    )
+                }
 
             guard windowTokens.count == windowTimestamps.count,
                 windowTokens.count == windowConfidences.count

@@ -77,7 +77,10 @@ public actor AsrManager {
     }
 
     /// Cached vocabulary loaded once during initialization
-    internal var vocabulary: [Int: String] = [:]
+    internal var vocabulary: [Int: String] = [:] {
+        didSet { phraseTokenizer = nil }
+    }
+    private var phraseTokenizer: ParakeetTokenizer?
     /// Sentence-final punctuation ids resolved from `vocabulary` (issue #905).
     internal var punctuationTokenIds: Set<Int> = Set(ASRConstants.punctuationTokens)
     /// Decode-time custom vocabulary (v3-family models), see `setCustomVocabulary`.
@@ -552,6 +555,7 @@ public actor AsrManager {
     ///   - reuse: Optional context for repeated calls on one growing recording (previews, then a final
     ///     pass). Windows byte-identical to ones decoded earlier through the same context are not decoded
     ///     again; see ``BatchWindowReuseContext``. `nil` (the default) decodes every window.
+    ///   - expected: Optional phrase for v3 or Ultra. A zero bonus disables the hint.
     /// - Note: Subscribe to `transcriptionProgressStream` before calling this method to observe progress.
     /// - Returns: An ASRResult containing the transcribed text and token timings
     /// - Throws: ASRError if transcription fails or models are not initialized
@@ -559,11 +563,27 @@ public actor AsrManager {
         _ audioSamples: [Float],
         decoderState: inout TdtDecoderState,
         language: Language? = nil,
-        reuse: BatchWindowReuseContext? = nil
+        reuse: BatchWindowReuseContext? = nil,
+        expected: ExpectedPhrase? = nil
     ) async throws -> ASRResult {
         try await withTranscriptionProgress { emitter in
-            try await transcribeWithState(
-                audioSamples, decoderState: &decoderState, language: language, reuse: reuse?.cache, emitter: emitter)
+            guard let expected, expected.bonus != 0 else {
+                return try await transcribeWithState(
+                    audioSamples, decoderState: &decoderState, language: language, reuse: reuse?.cache, emitter: emitter
+                )
+            }
+            guard modelVersion == .v3 || modelVersion == .ultra, customVocabularyTerms.isEmpty else {
+                throw ASRError.processingFailed(
+                    "Expected phrases require Parakeet v3 or Ultra without custom vocabulary")
+            }
+            let tokenizer = phraseTokenizer ?? ParakeetTokenizer(vocabulary: vocabulary)
+            phraseTokenizer = tokenizer
+            let matcher = try PhraseMatcher(
+                tokens: tokenizer.encode(expected.text), bonus: expected.bonus, topK: expected.topK)
+            return try await PhraseMatcher.$initial.withValue(matcher) {
+                try await transcribeWithState(
+                    audioSamples, decoderState: &decoderState, language: language, emitter: emitter)
+            }
         }
     }
 

@@ -132,7 +132,8 @@ internal struct TdtDecoderV3: Sendable {
         let vocabularyBias =
             vocabularyTerms.isEmpty
             ? nil : vocabulary.flatMap { NemotronVocabularyBias(terms: vocabularyTerms, tdtVocabulary: $0) }
-        let needsTopK = language != nil || vocabularyBias != nil
+        var matcher = PhraseMatcher.initial
+        let needsTopK = language != nil || vocabularyBias != nil || matcher != nil
         // A boosted token must still pass the language rules applied before the bias.
         let biasAllows: (Int) -> Bool = { id in
             guard let language, let vocabulary else { return true }
@@ -316,6 +317,9 @@ internal struct TdtDecoderV3: Sendable {
                 vocabularyBias, label: &label, score: &score, decision: decision, blankId: blankId,
                 allowed: biasAllows)
 
+            try matcher?.select(
+                decision, label: &label, score: &score, blankId: blankId, language: language, vocabulary: vocabulary)
+
             // Map duration bin to actual frame count
             // durationBins typically = [0,1,2,3,4] meaning skip 0-4 frames
             var duration = try TdtDurationMapping.mapDurationBin(
@@ -410,6 +414,10 @@ internal struct TdtDecoderV3: Sendable {
                     vocabularyBias, label: &label, score: &score, decision: innerDecision, blankId: blankId,
                     allowed: biasAllows)
 
+                try matcher?.select(
+                    innerDecision, label: &label, score: &score, blankId: blankId, language: language,
+                    vocabulary: vocabulary)
+
                 duration = try TdtDurationMapping.mapDurationBin(
                     innerDecision.durationBin, durationBins: config.tdtConfig.durationBins)
                 if innerBiasReplacedBlank { duration = min(duration, 1) }
@@ -454,6 +462,7 @@ internal struct TdtDecoderV3: Sendable {
                     hypothesis.suppressedTokens.append(label)
                     hypothesis.suppressedTimestamps.append(emissionTimestamp)
                 }
+                matcher?.accept(label)
                 hypothesis.lastToken = label  // Remember for next iteration
 
                 // CRITICAL: Update decoder LSTM with the new token
@@ -571,6 +580,9 @@ internal struct TdtDecoderV3: Sendable {
                         vocabularyBias, label: &token, score: &score, decision: decision,
                         blankId: config.tdtConfig.blankId, allowed: biasAllows)
                 }
+                try matcher?.select(
+                    decision, label: &token, score: &score, blankId: config.tdtConfig.blankId,
+                    language: language, vocabulary: vocabulary)
 
                 // Also get duration for proper timestamp calculation
                 let duration = try TdtDurationMapping.mapDurationBin(
@@ -609,6 +621,7 @@ internal struct TdtDecoderV3: Sendable {
                         hypothesis.suppressedTokens.append(token)
                         hypothesis.suppressedTimestamps.append(finalTimestamp)
                     }
+                    matcher?.accept(token)
                     hypothesis.lastToken = token
                     vocabularyBias?.observe(token)
 
