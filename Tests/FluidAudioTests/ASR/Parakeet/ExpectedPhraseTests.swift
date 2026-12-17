@@ -1,3 +1,4 @@
+import Foundation
 import Testing
 
 @testable import FluidAudio
@@ -21,9 +22,47 @@ struct ExpectedPhraseTests {
         #expect(matcher.next == 3)
         matcher.accept(3)
         matcher.accept(1)
-        #expect(matcher.next == 2)
-        matcher.accept(4)
-        #expect(matcher.next == 1)
+        #expect(matcher.next == nil)
+        matcher.accept(2)
+        #expect(matcher.next == nil)
+    }
+
+    @Test func completedPhraseCannotBoostAnotherCopy() throws {
+        var matcher = try #require(try PhraseMatcher(tokens: [20], bonus: 2, topK: 2))
+        let decision = TdtJointDecision(
+            token: 10, probability: 0.6, durationBin: 1, topKIds: [10, 20], topKLogits: [3, 2])
+        for winner in [20, 10, 10] {
+            var label = decision.token
+            var score = decision.probability
+            try matcher.select(decision, label: &label, score: &score, blankId: 8192, language: nil, vocabulary: nil)
+            #expect(label == winner)
+            matcher.accept(label)
+        }
+    }
+
+    @Test func realSpanishRecordingIsNotRepeated() async throws {
+        let url = try #require(
+            Bundle.module.url(
+                forResource: "Fixtures/dral-es-002-3.34-3s-16k-mono", withExtension: "wav"
+            ) ?? Bundle.module.url(forResource: "dral-es-002-3.34-3s-16k-mono", withExtension: "wav"))
+        let audio = try AudioConverter().resampleAudioFile(url)
+        let models = try await AsrModels.downloadAndLoad(version: .v3)
+        let manager = AsrManager(models: models)
+        func hear(_ expected: ExpectedPhrase?) async throws -> String {
+            var state = TdtDecoderState.make(decoderLayers: models.version.decoderLayers)
+            return try await manager.transcribe(
+                audio, decoderState: &state, language: .spanish, expected: expected
+            ).text
+        }
+        let plain = try await hear(nil)
+        let text = "Lo estoy interpretando como yo quiero, como yo pienso."
+        let silent = try await hear(ExpectedPhrase(text: text, bonus: 0, topK: 8))
+        #expect(silent.utf8.elementsEqual(plain.utf8))
+        let hinted = try await hear(ExpectedPhrase(text: text, bonus: 2, topK: 8))
+        #expect(hinted.count <= max(plain.count, text.count))
+        #expect(hinted.lowercased().components(separatedBy: "lo estoy interpretando").count == 2)
+        #expect(hinted.lowercased().contains("como yo pienso"))
+        await manager.cleanup()
     }
 
     @Test func testWindowResumesBeforeReplayedAudio() throws {

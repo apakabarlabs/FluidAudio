@@ -30,20 +30,21 @@ struct PhraseMatcher: Sendable {
         failure = links
     }
 
-    var next: Int { tokens[position] }
+    var next: Int? { position < tokens.count ? tokens[position] : nil }
 
     mutating func accept(_ token: Int) {
+        guard position < tokens.count else { return }
         while position > 0 && next != token {
             position = failure[position - 1]
         }
         if next == token { position += 1 }
-        if position == tokens.count { position = failure[position - 1] }
     }
 
     func select(
         _ decision: TdtJointDecision, label: inout Int, score: inout Float,
         blankId: Int, language: Language?, vocabulary: [Int: String]?
     ) throws {
+        guard let next else { return }
         guard let ids = decision.topKIds, let logits = decision.topKLogits, ids.count >= topK else {
             throw ASRError.processingFailed("Expected phrase requires at least \(topK) joint predictions")
         }
