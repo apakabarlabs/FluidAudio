@@ -348,6 +348,186 @@ final class AudioConverterTests: XCTestCase {
             result.count, expected: expectedSamples, toleranceFraction: 0.01, "Should handle long audio correctly")
     }
 
+    // MARK: - Sliced Resampling
+
+    /// Resampling feeds the converter in slices so a whole recording never has
+    /// to fit one AVAudioPCMBuffer (its byte count is a UInt32: 4 GiB, about
+    /// six hours of mono at 48 kHz). Slicing must not change the samples.
+    func testSlicedResampleMatchesSingleSlice() async throws {
+        let rate = 44100.0
+        let seconds = 7.3
+        let count = Int(rate * seconds)
+        let samples: [Float] = (0..<count).map { i in
+            let t = Double(i) / rate
+            return Float(0.5 * sin(2 * .pi * 440 * t) + 0.2 * sin(2 * .pi * 3_700 * t))
+        }
+        let whole = try audioConverter.resampleWithAVAudio(samples, from: rate, to: 16_000, sliceFrames: count)
+        let sliced = try audioConverter.resampleWithAVAudio(samples, from: rate, to: 16_000, sliceFrames: 4_096)
+        XCTAssertEqual(whole.count, sliced.count, "slicing changed the output length")
+        var maxDiff: Float = 0
+        for (a, b) in zip(whole, sliced) { maxDiff = max(maxDiff, abs(a - b)) }
+        XCTAssertLessThan(maxDiff, 1e-5, "slicing changed the samples")
+        assertApproximateCount(
+            sliced.count, expected: Int(16_000 * seconds), toleranceFraction: 0.01, "expected 16 kHz output")
+    }
+
+    func testSlicedResampleHandlesSliceLargerThanInput() async throws {
+        let samples: [Float] = (0..<1_000).map { Float(sin(Double($0) * 0.05)) }
+        let out = try audioConverter.resampleWithAVAudio(samples, from: 48_000, to: 16_000, sliceFrames: 1 << 20)
+        assertApproximateCount(
+            out.count, expected: 333, toleranceFraction: 0.05, "a slice larger than the input converts in one pass")
+    }
+
+    /// Files are converted as they are read: each chunk goes straight into one
+    /// converter instead of the whole recording being read at its source rate
+    /// first. That must not change the samples.
+    func testResampleAudioFileStreamsTheSameSamplesAsReadingItAll() async throws {
+        let rate = 48_000.0
+        let seconds = 3.7
+        let count = Int(rate * seconds)
+        let samples: [Float] = (0..<count).map { i in
+            let t = Double(i) / rate
+            return Float(0.4 * sin(2 * .pi * 220 * t) + 0.2 * sin(2 * .pi * 5_100 * t))
+        }
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("fluidaudio-stream-\(UUID().uuidString).wav")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: rate, channels: 1, interleaved: false)!
+        do {
+            let file = try AVAudioFile(forWriting: url, settings: format.settings)
+            let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(count))!
+            samples.withUnsafeBufferPointer { src in
+                buffer.floatChannelData![0].update(from: src.baseAddress!, count: count)
+            }
+            buffer.frameLength = AVAudioFrameCount(count)
+            try file.write(from: buffer)
+        }
+
+        let streamed = try audioConverter.resampleAudioFile(url)
+        let whole = try audioConverter.resampleWithAVAudio(samples, from: rate, to: 16_000, sliceFrames: count)
+        XCTAssertEqual(streamed.count, whole.count, "streaming changed the output length")
+        var maxDiff: Float = 0
+        for (a, b) in zip(streamed, whole) { maxDiff = max(maxDiff, abs(a - b)) }
+        XCTAssertLessThan(maxDiff, 1e-5, "streaming changed the samples")
+    }
+
+    /// `transcribe(url)` converts files past `streamingThreshold` to disk,
+    /// `transcribe(samples)` hosts read them with `resampleAudioFile`, and
+    /// `transcribe(buffer)` resamples a decoded buffer. All three must hand the
+    /// model the same samples, or one file gets several transcripts (#1112).
+    func testFileBufferAndDiskBackedConversionsMatch() async throws {
+        let rate = 48_000.0
+        let count = Int(rate * 3.7)
+        let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: rate, channels: 2, interleaved: false)!
+        let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(count))!
+        for i in 0..<count {
+            let t = Double(i) / rate
+            buffer.floatChannelData![0][i] = Float(0.4 * sin(2 * .pi * 220 * t) + 0.2 * sin(2 * .pi * 5_100 * t))
+            buffer.floatChannelData![1][i] = Float(0.3 * sin(2 * .pi * 330 * t) + 0.2 * sin(2 * .pi * 6_700 * t))
+        }
+        buffer.frameLength = AVAudioFrameCount(count)
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("fluidaudio-paths-\(UUID().uuidString).wav")
+        defer { try? FileManager.default.removeItem(at: url) }
+        do {
+            let file = try AVAudioFile(forWriting: url, settings: format.settings)
+            try file.write(from: buffer)
+        }
+
+        var outputs: [[Float]] = []
+        for quality in [AudioConverter.ResamplerQuality.fast, .balanced, .best] {
+            let converter = AudioConverter(resamplerQuality: quality)
+            let inMemory = try converter.resampleAudioFile(url)
+            let (source, _) = try AudioSourceFactory().makeDiskBackedSource(
+                from: url, targetSampleRate: 16_000, resamplerQuality: quality)
+            defer { source.cleanup() }
+            var diskBacked = [Float](repeating: 0, count: source.sampleCount)
+            try diskBacked.withUnsafeMutableBufferPointer {
+                try source.copySamples(into: $0.baseAddress!, offset: 0, count: $0.count)
+            }
+            let fromBuffer = try converter.resampleBuffer(buffer)
+            for (name, other) in [("disk-backed", diskBacked), ("buffer", fromBuffer)] {
+                XCTAssertEqual(other.count, inMemory.count, "\(quality): \(name) conversion gave a different length")
+                var maxDiff: Float = 0
+                for (a, b) in zip(other, inMemory) { maxDiff = max(maxDiff, abs(a - b)) }
+                XCTAssertLessThan(maxDiff, 1e-5, "\(quality): \(name) conversion gave different samples")
+            }
+            outputs.append(inMemory)
+        }
+        // The setting must reach the converter: the 5.1 kHz tone comes out
+        // differently through the fast and the Mastering resamplers.
+        var fastVsBalanced: Float = 0
+        for (a, b) in zip(outputs[0], outputs[1]) { fastVsBalanced = max(fastVsBalanced, abs(a - b)) }
+        XCTAssertGreaterThan(fastVsBalanced, 1e-3, "the resampler quality did not change the conversion")
+    }
+
+    /// Files convert to mono Float32 at the target rate whatever else the
+    /// target format says, as `resampleAudioFile` always returned.
+    func testResampleAudioFileReturnsMonoFloatForAnyTargetFormat() async throws {
+        let rate = 48_000.0
+        let count = Int(rate)
+        let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: rate, channels: 1, interleaved: false)!
+        let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(count))!
+        for i in 0..<count { buffer.floatChannelData![0][i] = Float(0.5 * sin(2 * .pi * 440 * Double(i) / rate)) }
+        buffer.frameLength = AVAudioFrameCount(count)
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("fluidaudio-target-\(UUID().uuidString).wav")
+        defer { try? FileManager.default.removeItem(at: url) }
+        do {
+            let file = try AVAudioFile(forWriting: url, settings: format.settings)
+            try file.write(from: buffer)
+        }
+
+        let int16 = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16_000, channels: 1, interleaved: false)!
+        let stereo = AVAudioFormat(
+            commonFormat: .pcmFormatFloat32, sampleRate: 16_000, channels: 2, interleaved: false)!
+        let reference = try audioConverter.resampleAudioFile(url)
+        for target in [int16, stereo] {
+            let samples = try AudioConverter(targetFormat: target).resampleAudioFile(url)
+            XCTAssertEqual(samples, reference, "\(target) changed the samples resampleAudioFile returns")
+        }
+    }
+
+    /// A buffer is converted through one output buffer of bounded size,
+    /// drained until the end, rather than one sized to the whole result (which
+    /// carries the same 4 GiB cap). A small cap must give the same samples.
+    func testConvertBufferWithASmallOutputCapMatchesOnePass() async throws {
+        let rate = 48_000.0
+        let count = Int(rate * 2.5)
+        let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: rate, channels: 1, interleaved: false)!
+        let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(count))!
+        for i in 0..<count {
+            buffer.floatChannelData![0][i] = Float(0.5 * sin(2 * .pi * 330 * Double(i) / rate))
+        }
+        buffer.frameLength = AVAudioFrameCount(count)
+        let target = AVAudioFormat(
+            commonFormat: .pcmFormatFloat32, sampleRate: 16_000, channels: 1, interleaved: false)!
+
+        let onePass = try audioConverter.convertBuffer(buffer, to: target, outputSliceFrames: 1 << 20)
+        let drained = try audioConverter.convertBuffer(buffer, to: target, outputSliceFrames: 4_096)
+        XCTAssertEqual(onePass.count, drained.count, "a small output cap changed the output length")
+        var maxDiff: Float = 0
+        for (a, b) in zip(onePass, drained) { maxDiff = max(maxDiff, abs(a - b)) }
+        XCTAssertLessThan(maxDiff, 1e-5, "a small output cap changed the samples")
+        assertApproximateCount(drained.count, expected: 40_000, toleranceFraction: 0.01, "expected 16 kHz output")
+    }
+
+    /// Opt-in: a recording longer than one AVAudioPCMBuffer can hold (set
+    /// FLUIDAUDIO_LONG_FILE to a 48 kHz file over 6 h 12 min, or 44.1 kHz over
+    /// 6 h 46 min). Before slicing, this threw "Failed to create conversion
+    /// buffer"; it needs several GB of memory and a minute or two, so it does
+    /// not run in the ordinary suite.
+    func testResampleAudioFileLongerThanOneBuffer() async throws {
+        guard let path = ProcessInfo.processInfo.environment["FLUIDAUDIO_LONG_FILE"] else {
+            throw XCTSkip("FLUIDAUDIO_LONG_FILE not set")
+        }
+        let file = try AVAudioFile(forReading: URL(fileURLWithPath: path))
+        let seconds = Double(file.length) / file.processingFormat.sampleRate
+        let samples = try audioConverter.resampleAudioFile(path: path)
+        assertApproximateCount(
+            samples.count, expected: Int(seconds * 16_000), toleranceFraction: 0.001, "whole file resampled to 16 kHz")
+    }
+
     // MARK: - Format Variation Tests
 
     func testConvertInt16Format() async throws {
@@ -445,6 +625,101 @@ final class AudioConverterTests: XCTestCase {
         assertApproximateCount(
             result2.count, expected: 8000, toleranceFraction: 0.02,
             "Second conversion should work expected 8000, got \(result2.count)")
+    }
+
+    func testReusedConverterMatchesFreshConverterBitForBit() async throws {
+        // Live capture delivers small buffers of uneven sizes; formats can change mid-stream.
+        let source48k = try recordedSpeech(sampleRate: 48000, channels: 1)
+        let source44k = try recordedSpeech(sampleRate: 44100, channels: 2)
+        let buffers =
+            try [512, 128, 4800, 481].map { try slice(source48k, frames: $0) }
+            + [try slice(source44k, frames: 1024)]
+            + [try slice(source48k, frames: 512)]
+
+        for buffer in buffers {
+            let fresh = try AudioConverter().resampleBuffer(buffer)
+            let reused = try audioConverter.resampleBuffer(buffer)
+            XCTAssertEqual(reused, fresh, "\(buffer.frameLength) frames at \(buffer.format.sampleRate) Hz")
+        }
+    }
+
+    func testConcurrentConversionsMatchSerialResults() async throws {
+        let source = try recordedSpeech(sampleRate: 48000, channels: 1)
+        let samples = Array(UnsafeBufferPointer(start: source.floatChannelData![0], count: Int(source.frameLength)))
+        let slices = (0..<16).map { Array(samples.prefix(256 + $0 * 37)) }
+        let expected = try slices.map { try AudioConverter().resampleBuffer(Self.monoBuffer($0, sampleRate: 48000)) }
+        let converter = audioConverter!
+
+        let results = try await withThrowingTaskGroup(of: (Int, [Float]).self) { group in
+            for (index, slice) in slices.enumerated() {
+                group.addTask {
+                    (index, try converter.resampleBuffer(Self.monoBuffer(slice, sampleRate: 48000)))
+                }
+            }
+            var byIndex = [[Float]](repeating: [], count: slices.count)
+            for try await (index, samples) in group { byIndex[index] = samples }
+            return byIndex
+        }
+        XCTAssertEqual(results, expected)
+    }
+
+    /// Half a second of a bundled speech recording, converted to a live capture format.
+    private func recordedSpeech(sampleRate: Double, channels: AVAudioChannelCount) throws -> AVAudioPCMBuffer {
+        let name = "01-validation-request-21.4s.wav"
+        guard
+            let url = Bundle.module.url(forResource: "Fixtures/\(name)", withExtension: nil)
+                ?? Bundle.module.url(forResource: name, withExtension: nil)
+        else { throw XCTSkip("fixture \(name) missing from test bundle") }
+        let file = try AVAudioFile(forReading: url)
+        let source = file.processingFormat
+        file.framePosition = AVAudioFramePosition(2 * source.sampleRate)
+        guard
+            let recorded = AVAudioPCMBuffer(pcmFormat: source, frameCapacity: AVAudioFrameCount(source.sampleRate / 2)),
+            let format = AVAudioFormat(
+                commonFormat: .pcmFormatFloat32, sampleRate: sampleRate, channels: channels, interleaved: false),
+            let converter = AVAudioConverter(from: source, to: format),
+            let output = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(sampleRate))
+        else { throw AudioConverterError.failedToCreateBuffer }
+        try file.read(into: recorded, frameCount: recorded.frameCapacity)
+        var delivered = false
+        var error: NSError?
+        let status = converter.convert(to: output, error: &error) { _, inputStatus in
+            if delivered {
+                inputStatus.pointee = .endOfStream
+                return nil
+            }
+            delivered = true
+            inputStatus.pointee = .haveData
+            return recorded
+        }
+        if let error { throw error }
+        XCTAssertNotEqual(status, .error)
+        return output
+    }
+
+    private static func monoBuffer(_ samples: [Float], sampleRate: Double) throws -> AVAudioPCMBuffer {
+        guard
+            let format = AVAudioFormat(
+                commonFormat: .pcmFormatFloat32, sampleRate: sampleRate, channels: 1, interleaved: false),
+            let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(samples.count))
+        else { throw AudioConverterError.failedToCreateBuffer }
+        buffer.frameLength = AVAudioFrameCount(samples.count)
+        samples.withUnsafeBufferPointer {
+            buffer.floatChannelData![0].update(from: $0.baseAddress!, count: samples.count)
+        }
+        return buffer
+    }
+
+    private func slice(_ buffer: AVAudioPCMBuffer, frames: Int) throws -> AVAudioPCMBuffer {
+        guard
+            let out = AVAudioPCMBuffer(pcmFormat: buffer.format, frameCapacity: AVAudioFrameCount(frames)),
+            let source = buffer.floatChannelData, let target = out.floatChannelData
+        else { throw AudioConverterError.failedToCreateBuffer }
+        out.frameLength = AVAudioFrameCount(frames)
+        for channel in 0..<Int(buffer.format.channelCount) {
+            target[channel].update(from: source[channel], count: frames)
+        }
+        return out
     }
 
     func testConverterFormatSwitching() async throws {

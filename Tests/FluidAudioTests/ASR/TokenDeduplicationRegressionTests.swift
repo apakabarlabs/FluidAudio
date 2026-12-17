@@ -492,7 +492,7 @@ final class TokenDeduplicationRegressionTests: XCTestCase {
         XCTAssertEqual(interior.emitTokensAfterFrame, 104 - 62 - AsrManager.redecodeEmissionJitterFrames)
     }
 
-    func testRedecodePlan_InactiveWithoutPreviousTokensOrTimestamps() {
+    func testRedecodePlan_DistinguishesFirstWindowFromEmptyFinalRedecode() {
         let legacy = AsrManager.redecodePlan(
             redecode: false,
             previousTokens: [1, 2],
@@ -509,14 +509,27 @@ final class TokenDeduplicationRegressionTests: XCTestCase {
             globalFrameOffset: 0
         )
         XCTAssertNil(noTimestamps.initialTimeIndexOverride, "Batch callers (no timestamps) keep legacy navigation")
+        XCTAssertNil(noTimestamps.emitTokensAfterFrame)
 
         let firstWindow = AsrManager.redecodePlan(
+            redecode: false,
+            previousTokens: [],
+            previousTokenTimestamps: [],
+            globalFrameOffset: 0
+        )
+        XCTAssertNil(firstWindow.initialTimeIndexOverride, "A first window keeps normal navigation")
+        XCTAssertNil(firstWindow.emitTokensAfterFrame)
+
+        let emptyFinalWindow = AsrManager.redecodePlan(
             redecode: true,
             previousTokens: [],
             previousTokenTimestamps: [],
             globalFrameOffset: 0
         )
-        XCTAssertNil(firstWindow.initialTimeIndexOverride, "Single-window streams have nothing to re-decode")
+        XCTAssertEqual(
+            emptyFinalWindow.initialTimeIndexOverride, 0,
+            "An EOF re-decode must reset navigation advanced by token-empty windows")
+        XCTAssertNil(emptyFinalWindow.emitTokensAfterFrame, "No emitted prefix needs suppression")
     }
 
     /// Clip 03 at chunk 9 (#897): the re-decode after the seam reads `and the
@@ -582,6 +595,83 @@ final class TokenDeduplicationRegressionTests: XCTestCase {
         XCTAssertNil(AsrManager.trailingWordStartIndex(pieces: ["▁one", "word"]), "index 0 would drop everything")
         XCTAssertNil(AsrManager.trailingWordStartIndex(pieces: ["no", "starts"]))
         XCTAssertNil(AsrManager.trailingWordStartIndex(pieces: []))
+    }
+
+    /// A re-decoded apostrophe suffix glues the last word to a word a token
+    /// subscriber already holds as stable (`▁it` stable, then `'` `s`). The next
+    /// re-decode must retire only what lies past that stable prefix.
+    func testRedecodeWordStart_NeverCutsIntoThePublishedStablePrefix() {
+        let pieces = ["▁say", "▁it", "'", "s"]
+        XCTAssertEqual(AsrManager.trailingWordStartIndex(pieces: pieces), 1)
+        XCTAssertEqual(AsrManager.redecodeWordStart(pieces: pieces, stableTokenFloor: 0), 1)
+        XCTAssertEqual(AsrManager.redecodeWordStart(pieces: pieces, stableTokenFloor: 2), 2)
+        XCTAssertNil(
+            AsrManager.redecodeWordStart(pieces: pieces, stableTokenFloor: 4),
+            "an all-stable previous window has no word left to re-decode")
+        XCTAssertNil(AsrManager.redecodeWordStart(pieces: ["▁one", "word"], stableTokenFloor: 0))
+    }
+
+    /// With the stable floor the seam can start mid-word (`'` after a stable
+    /// `▁it`). Reconciliation may retire only tokens from that start onwards.
+    func testReconcileFinalWindowSeam_MidWordStartNeverRetiresTheStablePrefix() {
+        let previousPieces = ["▁say", "▁it", "'", "s"]
+        let seam = AsrManager.reconcileFinalWindowSeam(
+            previousTokens: [1, 2, 3, 4],
+            previousTimestamps: [10, 20, 25, 28],
+            trailingWordStart: 2,
+            currentTokens: [3, 4, 5],
+            currentTimestamps: [25, 28, 40],
+            currentPieces: ["'", "s", "▁now"],
+            previousPieces: previousPieces
+        )
+        XCTAssertLessThanOrEqual(seam.droppedPrevious, previousPieces.count - 2)
+        XCTAssertLessThan(seam.droppedCurrent, 3, "the new word after the seam is kept")
+    }
+
+    /// The floor splits `▁it ' s` after a stable `▁it`, and the re-decode emits the
+    /// whole word again. Its copy of `▁it` goes before reconciliation, so the
+    /// stable prefix is not repeated: `say it's now`, never `say it it's now`.
+    func testFullWordReemissionAcrossAMidWordFloorKeepsTheStablePrefixOnce() {
+        let previousTokens = [1, 2, 3, 4]
+        let previousTimestamps = [10, 20, 25, 28]
+        let previousPieces = ["▁say", "▁it", "'", "s"]
+        var currentTokens = [2, 3, 4, 5]
+        var currentTimestamps = [20, 25, 28, 40]
+        var currentPieces = ["▁it", "'", "s", "▁now"]
+        let flooredStart = AsrManager.redecodeWordStart(pieces: previousPieces, stableTokenFloor: 2)
+        XCTAssertEqual(flooredStart, 2)
+
+        let copy = AsrManager.reemittedStableWordHead(
+            previousTokens: previousTokens, previousTimestamps: previousTimestamps,
+            wordStart: 1, flooredStart: 2,
+            currentTokens: currentTokens, currentTimestamps: currentTimestamps)
+        XCTAssertEqual(copy, 1)
+        currentTokens.removeFirst(copy)
+        currentTimestamps.removeFirst(copy)
+        currentPieces.removeFirst(copy)
+
+        let seam = AsrManager.reconcileFinalWindowSeam(
+            previousTokens: previousTokens, previousTimestamps: previousTimestamps,
+            trailingWordStart: 2, currentTokens: currentTokens, currentTimestamps: currentTimestamps,
+            currentPieces: currentPieces, previousPieces: previousPieces)
+        let merged =
+            Array(previousPieces.dropLast(seam.droppedPrevious))
+            + Array(currentPieces.dropFirst(seam.droppedCurrent))
+        XCTAssertEqual(merged, ["▁say", "▁it", "'", "s", "▁now"])
+        XCTAssertGreaterThanOrEqual(previousPieces.count - seam.droppedPrevious, 2, "the stable prefix stays")
+    }
+
+    /// Only an exact, in-place copy of the stable part is removed.
+    func testStableWordHeadNeedsTheSameTokensAtTheSameFrames() {
+        func head(_ tokens: [Int], _ frames: [Int], wordStart: Int = 1) -> Int {
+            AsrManager.reemittedStableWordHead(
+                previousTokens: [1, 2, 3, 4], previousTimestamps: [10, 20, 25, 28],
+                wordStart: wordStart, flooredStart: 2, currentTokens: tokens, currentTimestamps: frames)
+        }
+        XCTAssertEqual(head([2, 3], [20, 25]), 1)
+        XCTAssertEqual(head([9, 3], [20, 25]), 0, "a different word is new speech")
+        XCTAssertEqual(head([2, 3], [90, 95]), 0, "a later `it` is a real repetition")
+        XCTAssertEqual(head([2, 3], [20, 25], wordStart: 2), 0, "no split word, nothing to remove")
     }
 
     /// Clip 03 of the #855 fixtures: previous `▁c ode ▁and ▁an`, re-decode
@@ -816,14 +906,15 @@ final class TokenDeduplicationRegressionTests: XCTestCase {
 
     /// After keeping a punctuated previous word (`said` `.`), the trailing
     /// punctuation cleanup must stop at a boundary-marked apostrophe that begins
-    /// the next word (`▁'` `cause`): only the re-emitted `said` goes.
+    /// the next word (`▁'` `cause`): only the re-emitted `said` goes. A pause
+    /// separates `said` from `'cause`, so the run-on rule (#1183) keeps `said.`.
     func testReconcileFinalWindowSeam_PunctuationCleanupStopsAtNextWordStart() {
         let seam = AsrManager.reconcileFinalWindowSeam(
             previousTokens: [1, 2, 7883],  // ▁he ▁said .
             previousTimestamps: [96, 100, 103],
             trailingWordStart: 1,
             currentTokens: [2, 30, 31, 32],  // ▁said ▁' cause ▁more
-            currentTimestamps: [101, 104, 105, 112],
+            currentTimestamps: [101, 108, 109, 116],
             currentPieces: [" said", " '", "cause", " more"],
             previousPieces: [" he", " said", "."]
         )
@@ -942,7 +1033,9 @@ final class TokenDeduplicationRegressionTests: XCTestCase {
         )
         XCTAssertEqual(different.droppedPrevious, 4, "`Savior.` retires for the re-decoded `Saviour`")
         XCTAssertEqual(different.droppedCurrent, 4, "head and re-emitted `had been the` go; `Saviour` stays")
-        // Same spelling: the whole re-emitted word goes, never `S` alone.
+        // Same spelling, and the re-decode runs on into `of all`: the kept copy's
+        // period was the window edge, so it retires for the whole re-emitted
+        // word, never `S` alone.
         let same = AsrManager.reconcileFinalWindowSeam(
             previousTokens: [1, 2, 3, 4, 5, 6, 7, 7883],
             previousTimestamps: previousTs,
@@ -952,8 +1045,166 @@ final class TokenDeduplicationRegressionTests: XCTestCase {
             currentPieces: ["ist", " had", " been", " the", " S", "avi", "or", " of", " all"],
             previousPieces: previousPieces
         )
-        XCTAssertEqual(same.droppedPrevious, 0)
-        XCTAssertEqual(same.droppedCurrent, 7)
+        XCTAssertEqual(same.droppedPrevious, 4)
+        XCTAssertEqual(same.droppedCurrent, 4)
+    }
+
+    /// A window edge can close a sentence the audio has not finished: `como
+    /// yo.`, then the re-decode reads `yo pienso.` (#1183). The kept copy's
+    /// period contradicts the re-decode, so `yo.` retires for it. The earlier
+    /// `yo` of `como yo quiero`, suppressed 10 frames back, is not evidence of
+    /// a repetition; a suppressed copy on the previous word's own frame is.
+    func testReconcileFinalWindowSeam_EdgePunctuationRetiresWhenRedecodeRunsOn() {
+        let previousPieces = [" como", " yo", " qu", "ier", "o", " y", " como", " yo", "."]
+        let runOn = AsrManager.reconcileFinalWindowSeam(
+            previousTokens: [1, 2, 3, 4, 5, 6, 1, 2, 7883],
+            previousTimestamps: [13, 16, 20, 20, 21, 23, 24, 26, 28],
+            trailingWordStart: 7,
+            // The re-decode ends inside the jitter margin of the previous last frame.
+            currentTokens: [5, 6, 1, 2, 8, 9, 7883],
+            currentTimestamps: [22, 24, 26, 28, 30, 31, 32],
+            currentPieces: ["o", " y", " como", " yo", " pien", "so", "."],
+            previousPieces: previousPieces,
+            suppressedPieces: [" yo", " qu"],
+            suppressedTimestamps: [16, 20]
+        )
+        XCTAssertEqual(runOn.droppedPrevious, 2, "`yo.` retires")
+        XCTAssertEqual(runOn.droppedCurrent, 3, "the head and re-emitted `y como` go; `yo pienso.` stays")
+        let repetition = AsrManager.reconcileFinalWindowSeam(
+            previousTokens: [1, 2, 7883],  // ▁let's ▁go .
+            previousTimestamps: [96, 100, 100],
+            trailingWordStart: 1,
+            currentTokens: [2, 31],  // ▁go ▁again
+            currentTimestamps: [106, 109],
+            currentPieces: [" go", " again"],
+            previousPieces: [" let's", " go", "."],
+            suppressedPieces: [" go"],
+            suppressedTimestamps: [94]
+        )
+        XCTAssertEqual(repetition.droppedPrevious, 0, "`go.` was re-emitted (suppressed); `go again` is new")
+        XCTAssertEqual(repetition.droppedCurrent, 0)
+    }
+
+    /// The run-on rule counts a word that begins with a boundary-marked
+    /// apostrophe (`▁'` `cause`) as the next word: `said.` + `said 'cause more`
+    /// with no pause retires `said.`, as `yo.` + `yo pienso` does.
+    func testReconcileFinalWindowSeam_EdgePunctuationRetiresBeforeAnApostropheLedWord() {
+        let seam = AsrManager.reconcileFinalWindowSeam(
+            previousTokens: [1, 2, 7883],  // ▁he ▁said .
+            previousTimestamps: [96, 100, 103],
+            trailingWordStart: 1,
+            currentTokens: [2, 30, 31, 32],  // ▁said ▁' cause ▁more
+            currentTimestamps: [101, 104, 105, 112],
+            currentPieces: [" said", " '", "cause", " more"],
+            previousPieces: [" he", " said", "."]
+        )
+        XCTAssertEqual(seam.droppedPrevious, 2, "`said.` retires")
+        XCTAssertEqual(seam.droppedCurrent, 0, "`said 'cause more` stays")
+    }
+
+    /// A late sentence-final mark does not stretch the previous word (#1195): the
+    /// pieces of `einverstanden` end at frame 53 but its `.` comes at 69, and the
+    /// fresh re-decode skips the word and starts with the next speaker's `Ich` at
+    /// 72. `Ich` begins after the word, so `einverstanden.` stays.
+    func testReconcileFinalWindowSeam_LateSentenceMarkKeepsAWordTheReDecodeSkipped() {
+        let seam = AsrManager.reconcileFinalWindowSeam(
+            previousTokens: [1, 2, 3, 4, 5, 6, 7, 8, 9],
+            previousTimestamps: [36, 39, 40, 42, 44, 47, 49, 53, 69],
+            trailingWordStart: 4,
+            currentTokens: [20, 21, 22, 23],
+            currentTimestamps: [72, 75, 79, 81],
+            currentPieces: [" Ich", " bin", " Ma", "x"],
+            previousPieces: [" Aus", "w", "ert", "ung", " ein", "ver", "st", "anden", "."],
+            stableTokenFloor: 4
+        )
+        XCTAssertEqual(seam.droppedPrevious, 0, "`Ich` begins after `einverstanden`; the re-decode skipped that word")
+        XCTAssertEqual(seam.droppedCurrent, 0)
+    }
+
+    /// Control for #1195: a re-decode that re-reads a cut word still retires it,
+    /// with a mark behind it or not.
+    func testReconcileFinalWindowSeam_ACutWordWithAMarkIsStillRetiredForItsReReading() {
+        let seam = AsrManager.reconcileFinalWindowSeam(
+            previousTokens: [1, 2, 3],
+            previousTimestamps: [3767, 3770, 3773],
+            trailingWordStart: 1,
+            currentTokens: [30, 31, 32],
+            currentTimestamps: [3774, 3776, 3779],
+            currentPieces: [" ein", "mal", " durch"],
+            previousPieces: [" noch", " ein", "."],
+            stableTokenFloor: 1
+        )
+        XCTAssertEqual(seam.droppedPrevious, 2, "`ein.` is a fragment of `einmal`, which replaces it")
+        XCTAssertEqual(seam.droppedCurrent, 0)
+    }
+
+    /// Which word a suppressed copy re-reads is decided by the kept words, not
+    /// by which re-emission lands nearer: a suppressed copy of the last word
+    /// that drifted further than the visible repetition still protects it, and
+    /// a suppressed copy of an earlier occurrence protects nothing. Frames are
+    /// those of a later window (non-zero offset).
+    func testReconcileFinalWindowSeam_SuppressedCopyIsMatchedToItsOwnOccurrence() {
+        let drifted = AsrManager.reconcileFinalWindowSeam(
+            previousTokens: [1, 2, 7883],  // ▁let's ▁go .
+            previousTimestamps: [296, 300, 300],
+            trailingWordStart: 1,
+            currentTokens: [2, 31],  // ▁go ▁again
+            currentTimestamps: [306, 309],
+            currentPieces: [" go", " again"],
+            previousPieces: [" let's", " go", "."],
+            suppressedPieces: [" go"],
+            suppressedTimestamps: [293]
+        )
+        XCTAssertEqual(drifted.droppedPrevious, 0, "`go.` was re-read 7 frames early; `go again` is a second word")
+        XCTAssertEqual(drifted.droppedCurrent, 0)
+        let earlier = AsrManager.reconcileFinalWindowSeam(
+            previousTokens: [1, 2, 3, 4, 2],  // ▁we ▁go ▁where ▁you ▁go
+            previousTimestamps: [236, 239, 241, 244, 247],
+            trailingWordStart: 4,
+            currentTokens: [2, 31],  // ▁go ▁home
+            currentTimestamps: [253, 262],
+            currentPieces: [" go", " home"],
+            previousPieces: [" we", " go", " where", " you", " go"],
+            suppressedPieces: [" go", " where", " you"],
+            suppressedTimestamps: [239, 241, 244]
+        )
+        XCTAssertEqual(earlier.droppedPrevious, 0)
+        XCTAssertEqual(
+            earlier.droppedCurrent, 1, "the suppressed `go` is the first one; the visible `go` is the drifted copy")
+    }
+
+    /// The run-on rule needs all of its evidence. `yo.` stays when the
+    /// re-decode keeps its own punctuation behind the word, when a pause
+    /// separates the word from the next one, and when the kept copy carries
+    /// no punctuation to contradict.
+    func testReconcileFinalWindowSeam_EdgePunctuationStaysWithoutRunOnEvidence() {
+        func droppedPrevious(
+            previousPieces: [String] = [" como", " yo", "."], currentPieces: [String], currentTimestamps: [Int]
+        ) -> Int {
+            AsrManager.reconcileFinalWindowSeam(
+                previousTokens: Array([1, 2, 7883].prefix(previousPieces.count)),
+                previousTimestamps: Array([24, 26, 28].prefix(previousPieces.count)),
+                trailingWordStart: 1,
+                currentTokens: Array([2, 7883, 8, 9].suffix(currentPieces.count)),
+                currentTimestamps: currentTimestamps,
+                currentPieces: currentPieces,
+                previousPieces: previousPieces
+            ).droppedPrevious
+        }
+        XCTAssertEqual(
+            droppedPrevious(currentPieces: [" yo", ".", " pien", "so"], currentTimestamps: [28, 29, 31, 32]), 0,
+            "the re-decode closes the sentence too")
+        XCTAssertEqual(
+            droppedPrevious(currentPieces: [" yo", " pien", "so"], currentTimestamps: [28, 34, 35]), 0,
+            "a pause follows the word")
+        XCTAssertEqual(
+            droppedPrevious(
+                previousPieces: [" como", " yo"], currentPieces: [" yo", " pien", "so"],
+                currentTimestamps: [28, 30, 31]), 0,
+            "no punctuation to retire")
+        XCTAssertEqual(
+            droppedPrevious(currentPieces: [" yo", " pien", "so"], currentTimestamps: [28, 30, 31]), 2,
+            "the same input with a period and no pause retires")
     }
 
     /// A fast repetition inside the duplicate tolerance (`go` at 100, `go

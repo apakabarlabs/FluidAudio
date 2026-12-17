@@ -200,7 +200,7 @@ enum TranscribeCommand {
 
     // MARK: - Argument Parsing
 
-    private struct ParsedArgs {
+    struct ParsedArgs {
         var showMetadata = false
         var wordTimestamps = false
         var outputJsonPath: String?
@@ -208,9 +208,19 @@ enum TranscribeCommand {
         /// `--model-version unified`: Parakeet Unified 0.6B (English, punctuation and capitalization) through
         /// `UnifiedAsrManager`, which is not an `AsrModelVersion`.
         var unified = false
+        /// `--model-version nemotron-unified`: nemotron-labs-unified-asr-0.6b (25 European languages) through the
+        /// same `UnifiedAsrManager`, with the language prompt from `--unified-language` (default `auto`).
+        var nemotronUnifiedLanguage: NemotronUnifiedLanguage?
+        /// `--unified-precision`: Unified encoder precision. nemotron-unified defaults to fp16 (int8 lost accuracy on
+        /// French in the conversion's FLEURS check); English unified keeps its int8 default.
+        var unifiedPrecision: UnifiedEncoderPrecision?
         var modelDir: String?
         var localModelDir: String?
         var customVocabPath: String?
+        /// `--files-from <path>`: one audio path per line, `#` comments and blanks skipped.
+        var filesFromPath: String?
+        /// `--concurrency <n>`: transcribe this many files at once, sharing one set of models.
+        var concurrency: Int = 1
         var parakeetVariant: StreamingModelVariant?
         var language: Language?
         var encoderPrecision: ParakeetEncoderPrecision = .int8
@@ -218,6 +228,7 @@ enum TranscribeCommand {
         var melChunkContext: Bool? = nil
         var dualDecodeArbitration = false
         var seamGapRepair = true
+        var seamGapRepairMinGapSeconds: Double? = nil
         var seamTimingRealignment = true
         var streamingMode = false
 
@@ -242,6 +253,19 @@ enum TranscribeCommand {
         var vocabSpotterMinSimMulti: Float?
         // #724: disable the acoustic spotter-rescue pass (pre-#634 behavior).
         var vocabDisableSpotterRescue: Bool = false
+
+        func batchRescoreParameters(
+            for vocabulary: CustomVocabularyContext
+        ) -> (
+            cbw: Float, minSimilarity: Float, marginSeconds: Double
+        ) {
+            VocabularyBoostingSession.rescoreParameters(
+                .init(
+                    cbw: vocabCbw, minSimilarity: vocabMinSimilarity,
+                    marginSeconds: vocabMargin ?? ContextBiasingConstants.defaultMarginSeconds),
+                sizeConfig: ContextBiasingConstants.rescorerConfig(forVocabSize: vocabulary.terms.count),
+                vocabularyFloor: vocabulary.minSimilarity)
+        }
     }
 
     private static func parseArguments(_ args: [String]) -> ParsedArgs? {
@@ -299,21 +323,46 @@ enum TranscribeCommand {
                         parsed.modelVersion = .ultra
                     case "phonon2", "phonon-2":
                         parsed.modelVersion = .phonon2
+                    case "phonon25", "phonon-2.5":
+                        parsed.modelVersion = .phonon25
+                    case "bark3", "bark-3", "bark":
+                        parsed.modelVersion = .bark3
+                    case "bark3-clean", "bark-3-clean", "bark-clean":
+                        parsed.modelVersion = .bark3Clean
                     case "tdt-ctc-110m", "110m":
                         parsed.modelVersion = .tdtCtc110m
                     case "tdt-ja", "ja":
                         parsed.modelVersion = .tdtJa
                     case "unified":
                         parsed.unified = true
+                    case "nemotron-unified":
+                        parsed.unified = true
+                        if parsed.nemotronUnifiedLanguage == nil { parsed.nemotronUnifiedLanguage = .auto }
                     default:
                         fputs(
-                            "ERROR: Invalid model version: \(args[i + 1]). Use 'v2', 'v3', 'redux', 'ultra', 'phonon2', 'tdt-ctc-110m', 'tdt-ja', or 'unified'\n",
+                            "ERROR: Invalid model version: \(args[i + 1]). Use 'v2', 'v3', 'redux', 'ultra', 'phonon2', 'phonon25', 'bark3', 'bark3-clean', 'tdt-ctc-110m', 'tdt-ja', 'unified' or 'nemotron-unified'\n",
                             stderr)
                         fflush(stderr)
                         return nil
                     }
                     i += 1
                 }
+            case "--unified-language":
+                guard i + 1 < args.count, let lang = NemotronUnifiedLanguage(rawValue: args[i + 1].lowercased()) else {
+                    let valid = NemotronUnifiedLanguage.allCases.map(\.rawValue).joined(separator: ", ")
+                    fputs("ERROR: --unified-language must be one of: \(valid)\n", stderr)
+                    return nil
+                }
+                parsed.nemotronUnifiedLanguage = lang
+                i += 1
+            case "--unified-precision":
+                guard i + 1 < args.count, let precision = UnifiedEncoderPrecision(rawValue: args[i + 1].lowercased())
+                else {
+                    fputs("ERROR: --unified-precision must be int8 or fp16\n", stderr)
+                    return nil
+                }
+                parsed.unifiedPrecision = precision
+                i += 1
             case "--local-model-dir":
                 guard i + 1 < args.count else {
                     fputs("ERROR: --local-model-dir requires a directory\n", stderr)
@@ -324,6 +373,16 @@ enum TranscribeCommand {
             case "--model-dir":
                 if i + 1 < args.count {
                     parsed.modelDir = args[i + 1]
+                    i += 1
+                }
+            case "--concurrency":
+                if i + 1 < args.count, let n = Int(args[i + 1]), n > 0 {
+                    parsed.concurrency = min(n, 32)
+                    i += 1
+                }
+            case "--files-from":
+                if i + 1 < args.count {
+                    parsed.filesFromPath = args[i + 1]
                     i += 1
                 }
             case "--custom-vocab":
@@ -372,6 +431,11 @@ enum TranscribeCommand {
                 parsed.dualDecodeArbitration = true
             case "--no-seam-gap-repair":
                 parsed.seamGapRepair = false
+            case "--seam-gap-min":
+                if i + 1 < args.count {
+                    parsed.seamGapRepairMinGapSeconds = Double(args[i + 1])
+                    i += 1
+                }
             case "--no-seam-timing-realignment":
                 parsed.seamTimingRealignment = false
 
@@ -482,6 +546,19 @@ enum TranscribeCommand {
             exit(1)
         }
 
+        // One model load, many files. Transcribing a folder used to mean one process per file, and the
+        // model load — a few hundred milliseconds against a voice note of one or two seconds — was most
+        // of the work. `--files-from` keeps the manager alive across the list.
+        let audioFiles: [String]
+        do {
+            audioFiles = try loadFileList(primary: audioFile, from: parsed.filesFromPath)
+        } catch {
+            fputs(
+                "ERROR: cannot read --files-from \(parsed.filesFromPath ?? ""): \(error.localizedDescription)\n", stderr
+            )
+            exit(1)
+        }
+
         if parsed.unified {
             logger.info("Using Parakeet Unified (batch) with token timings\n")
             await runUnified(audioFile: audioFile, args: parsed)
@@ -493,7 +570,7 @@ enum TranscribeCommand {
             await runStreaming(audioFile: audioFile, args: parsed)
         } else {
             logger.info("Using batch mode with direct processing\n")
-            await runBatch(audioFile: audioFile, args: parsed)
+            await runBatch(audioFiles: audioFiles, args: parsed)
         }
     }
 
@@ -510,7 +587,7 @@ enum TranscribeCommand {
         if args.customVocabPath != nil { ignored.append("--custom-vocab") }
         if args.parakeetVariant != nil { ignored.append("--parakeet-variant") }
         if args.language != nil { ignored.append("--language") }
-        if args.encoderPrecision != .int8 { ignored.append("--encoder-precision") }
+        if args.encoderPrecision != .int8 { ignored.append("--encoder-precision (use --unified-precision)") }
         if args.encoderComputeUnits != nil { ignored.append("--encoder-compute-units") }
         if args.streamingMode { ignored.append("--streaming") }
         if !ignored.isEmpty {
@@ -520,7 +597,14 @@ enum TranscribeCommand {
         do {
             let samples = try AudioConverter().resampleAudioFile(path: audioFile)
             let duration = Double(samples.count) / 16000.0
-            let manager = UnifiedAsrManager()
+            let manager: UnifiedAsrManager
+            if let language = args.nemotronUnifiedLanguage {
+                manager = UnifiedAsrManager(
+                    config: UnifiedConfig(family: .nemotronMultilingual(language)),
+                    encoderPrecision: args.unifiedPrecision ?? .fp16)
+            } else {
+                manager = UnifiedAsrManager(encoderPrecision: args.unifiedPrecision ?? .int8)
+            }
             try await manager.loadModels()
             let start = Date()
             let result = try await manager.transcribeWithTimings(samples)
@@ -597,8 +681,60 @@ enum TranscribeCommand {
             encoderComputeUnits: args.encoderComputeUnits)
     }
 
+    /// `--files-from` list plus the positional file, in that order, de-duplicated by absolute path.
+    ///
+    /// Throws when a manifest was asked for and cannot be read: a batch that quietly falls back to the
+    /// single positional file looks like a successful run that transcribed one file.
+    private static func loadFileList(primary: String, from manifest: String?) throws -> [String] {
+        var files = [primary]
+        if let manifest {
+            let text = try String(contentsOfFile: manifest, encoding: .utf8)
+            // `split(separator: "\n")` would treat CRLF as one character and return a single entry:
+            // a manifest written on Windows would then name one absurd path. `isNewline` handles both.
+            for raw in text.split(whereSeparator: \.isNewline) {
+                let line = raw.trimmingCharacters(in: .whitespaces.union(.init(charactersIn: "\u{feff}")))
+                if line.isEmpty || line.hasPrefix("#") { continue }
+                files.append(line)
+            }
+        }
+        var seen = Set<String>()
+        return files.filter { seen.insert(URL(fileURLWithPath: $0).standardizedFileURL.path).inserted }
+    }
+
+    /// Where each result is written, decided up front so a collision is an error and not a silent overwrite.
+    ///
+    /// Two inputs with the same stem (`alice/meeting.wav`, `bob/meeting.wav`, or `meeting.wav` beside
+    /// `meeting.mp3`) would otherwise write one file and keep whichever finished last.
+    private static func outputTargets(for files: [String], base: String?, count: Int) throws -> [String]? {
+        guard let base, count > 1 else { return nil }
+        var seen = Set<String>()
+        var targets: [String] = []
+        for file in files {
+            let name = URL(fileURLWithPath: file).deletingPathExtension().lastPathComponent
+            var target = URL(fileURLWithPath: base, isDirectory: true)
+                .appendingPathComponent(name).appendingPathExtension("json").path
+            // Same stem, different file: keep both by disambiguating with the extension, then a counter.
+            if !seen.insert(target.lowercased()).inserted {
+                let ext = URL(fileURLWithPath: file).pathExtension
+                target =
+                    URL(fileURLWithPath: base, isDirectory: true)
+                    .appendingPathComponent("\(name)-\(ext.isEmpty ? "audio" : ext)")
+                    .appendingPathExtension("json").path
+                var n = 2
+                while !seen.insert(target.lowercased()).inserted {
+                    target =
+                        URL(fileURLWithPath: base, isDirectory: true)
+                        .appendingPathComponent("\(name)-\(ext)-\(n)").appendingPathExtension("json").path
+                    n += 1
+                }
+            }
+            targets.append(target)
+        }
+        return targets
+    }
+
     private static func runBatch(
-        audioFile: String, args: ParsedArgs
+        audioFiles: [String], args: ParsedArgs
     ) async {
         do {
             let models = try await loadModels(args)
@@ -609,13 +745,90 @@ enum TranscribeCommand {
                 melChunkContext: args.melChunkContext,
                 dualDecodeArbitration: args.dualDecodeArbitration,
                 seamGapRepair: args.seamGapRepair,
+                seamGapRepairMinGapSeconds: args.seamGapRepairMinGapSeconds
+                    ?? ASRConfig.default.seamGapRepairMinGapSeconds,
                 seamTimingRealignment: args.seamTimingRealignment
             )
-            let asrManager = AsrManager(config: asrConfig)
-            try await asrManager.loadModels(models)
+            // One `ASREncoder` load, N managers. The models are the expensive, shared part; a manager is a
+            // decoder state and a few references, so a handful of them costs nothing and lets the files
+            // in a list be transcribed at the same time.
+            let workers = max(1, min(args.concurrency, audioFiles.count))
+            var managers: [AsrManager] = []
+            for _ in 0..<workers {
+                let manager = AsrManager(config: asrConfig)
+                try await manager.loadModels(models)
+                managers.append(manager)
+            }
+            logger.info("ASR Manager initialized successfully (\(workers) concurrent)")
+            let box = AsrModelsBox(models: models)
+            // Decided before any work: a collision found halfway through a batch is a batch already half
+            // overwritten.
+            let targets = try outputTargets(for: audioFiles, base: args.outputJsonPath, count: audioFiles.count)
+            if let targets, audioFiles.count > 1, let base = args.outputJsonPath {
+                try? FileManager.default.createDirectory(
+                    at: URL(fileURLWithPath: base, isDirectory: true), withIntermediateDirectories: true)
+                for target in targets { logger.info("→ \(target)") }
+            }
 
-            logger.info("ASR Manager initialized successfully")
+            if workers == 1 {
+                for (offset, audioFile) in audioFiles.enumerated() {
+                    if audioFiles.count > 1 {
+                        logger.info("[\(offset + 1)/\(audioFiles.count)] \(audioFile)")
+                    }
+                    await transcribeOne(
+                        audioFile: audioFile, box: box, asrManager: managers[0], args: args,
+                        of: audioFiles.count, jsonTarget: targets?[offset])
+                }
+            } else {
+                // One task per manager, each with a fixed slice: no hand-off, no shared queue, so a
+                // manager is never used by two tasks at once. Files are dealt round-robin so the slices
+                // carry a similar mix of lengths — a slice of only long notes would set the wall time.
+                var slices = Array(repeating: [(Int, String)](), count: workers)
+                for (offset, file) in audioFiles.enumerated() {
+                    slices[offset % workers].append((offset, file))
+                }
+                await withTaskGroup(of: Void.self) { group in
+                    for (slot, slice) in slices.enumerated() where !slice.isEmpty {
+                        let manager = managers[slot]
+                        group.addTask {
+                            for (offset, file) in slice {
+                                await transcribeOne(
+                                    audioFile: file, box: box, asrManager: manager, args: args,
+                                    of: audioFiles.count, jsonTarget: targets?[offset])
+                            }
+                        }
+                    }
+                    await group.waitForAll()
+                }
+            }
 
+            for manager in managers {
+                await manager.cleanup()
+            }
+
+        } catch {
+            logger.error("Batch transcription failed: \(error)")
+        }
+    }
+
+    /// The loaded CoreML bundle, carried across task boundaries.
+    ///
+    /// `AsrModels` holds CoreML model handles that are read-only once loaded, so sharing them is safe even
+    /// though the type does not say so; this box is the promise, made once, in one place.
+    private struct AsrModelsBox: @unchecked Sendable {
+        let models: AsrModels
+    }
+
+    /// One file, with the manager already loaded. Split out so a list costs one model load rather than N.
+    private static func transcribeOne(
+        audioFile: String, box: AsrModelsBox, asrManager: AsrManager, args: ParsedArgs, of total: Int,
+        jsonTarget: String? = nil
+    ) async {
+        do {
+            // Assigning the already-loaded models back onto the manager is a handful of references, not
+            // a reload: the CoreML models stay in memory. Without it the second file fails
+            // `notInitialized`, because the manager drops its references after a transcription.
+            try await asrManager.loadModels(box.models)
             let audioFileURL = URL(fileURLWithPath: audioFile)
             logger.info("Transcribing file: \(audioFileURL) ...")
             var decoderState = TdtDecoderState.make(decoderLayers: await asrManager.decoderLayerCount)
@@ -660,7 +873,6 @@ enum TranscribeCommand {
                 if let tokenTimings = result.tokenTimings, !tokenTimings.isEmpty, !logProbs.isEmpty {
                     let ctcModelDir = CtcModels.defaultCacheDirectory(for: ctcModels.variant)
 
-                    let vocabConfig = ContextBiasingConstants.rescorerConfig(forVocabSize: customVocab.terms.count)
                     let rescorerConfig = makeRescorerConfig(args)
 
                     let rescorer = try await VocabularyRescorer.create(
@@ -670,13 +882,7 @@ enum TranscribeCommand {
                         ctcModelDirectory: ctcModelDir
                     )
 
-                    // Vocabulary-size-aware default, overridable via CLI.
-                    // Per-term minSimilarity overrides are applied inside the
-                    // rescorer regardless of this global value.
-                    let minSimilarity: Float = args.vocabMinSimilarity ?? vocabConfig.minSimilarity
-                    let cbw: Float = args.vocabCbw ?? vocabConfig.cbw
-                    let marginSeconds: Double = args.vocabMargin ?? ContextBiasingConstants.defaultMarginSeconds
-
+                    let (cbw, minSimilarity, marginSeconds) = args.batchRescoreParameters(for: customVocab)
                     let rescoreOutput = rescorer.ctcTokenRescore(
                         transcript: result.text,
                         tokenTimings: tokenTimings,
@@ -714,6 +920,20 @@ enum TranscribeCommand {
             print(result.text)
 
             if let outputJsonPath = args.outputJsonPath {
+                // A list names a directory; each result takes its input's name, decided up front so
+                // two inputs with one stem cannot overwrite each other.
+                let jsonTarget =
+                    total > 1
+                    ? (jsonTarget
+                        ?? URL(fileURLWithPath: outputJsonPath, isDirectory: true)
+                        .appendingPathComponent(audioFileURL.deletingPathExtension().lastPathComponent)
+                        .appendingPathExtension("json").path)
+                    : outputJsonPath
+                if total > 1 {
+                    try FileManager.default.createDirectory(
+                        at: URL(fileURLWithPath: outputJsonPath, isDirectory: true),
+                        withIntermediateDirectories: true)
+                }
                 let wordTimings = WordTimingMerger.mergeTokensIntoWords(result.tokenTimings ?? [])
                 let modelVersionLabel: String
                 switch args.modelVersion {
@@ -722,6 +942,9 @@ enum TranscribeCommand {
                 case .redux: modelVersionLabel = "redux"
                 case .ultra: modelVersionLabel = "ultra"
                 case .phonon2: modelVersionLabel = "phonon2"
+                case .phonon25: modelVersionLabel = "phonon25"
+                case .bark3: modelVersionLabel = "bark3"
+                case .bark3Clean: modelVersionLabel = "bark3-clean"
                 case .tdtCtc110m: modelVersionLabel = "tdt-ctc-110m"
                 case .tdtJa: modelVersionLabel = "tdt-ja"
                 }
@@ -737,8 +960,8 @@ enum TranscribeCommand {
                     wordTimings: wordTimings,
                     timingsConfirmed: nil
                 )
-                try writeJsonOutput(output, to: outputJsonPath)
-                logger.info("💾 JSON results saved to: \(outputJsonPath)")
+                try writeJsonOutput(output, to: jsonTarget)
+                logger.info("💾 JSON results saved to: \(jsonTarget)")
             }
 
             if args.wordTimestamps {
@@ -823,6 +1046,14 @@ enum TranscribeCommand {
         )
     }
 
+    /// `--vocab-cbw` / `--vocab-min-similarity` / `--vocab-margin` for the managers' sessions (#967); unset flags
+    /// keep the session defaults.
+    private static func makeSessionThresholds(_ args: ParsedArgs) -> VocabularyBoostingSession.Thresholds {
+        VocabularyBoostingSession.Thresholds(
+            cbw: args.vocabCbw, minSimilarity: args.vocabMinSimilarity,
+            marginSeconds: args.vocabMargin ?? VocabularyBoostingSession.Thresholds.default.marginSeconds)
+    }
+
     private static func runStreaming(
         audioFile: String, args: ParsedArgs
     ) async {
@@ -851,7 +1082,8 @@ enum TranscribeCommand {
                 try await streamingAsr.configureVocabularyBoosting(
                     vocabulary: customVocab,
                     ctcModels: ctcModels,
-                    config: makeRescorerConfig(args)
+                    config: makeRescorerConfig(args),
+                    thresholds: makeSessionThresholds(args)
                 )
             }
 
@@ -983,6 +1215,9 @@ enum TranscribeCommand {
                 case .redux: modelVersionLabel = "redux"
                 case .ultra: modelVersionLabel = "ultra"
                 case .phonon2: modelVersionLabel = "phonon2"
+                case .phonon25: modelVersionLabel = "phonon25"
+                case .bark3: modelVersionLabel = "bark3"
+                case .bark3Clean: modelVersionLabel = "bark3-clean"
                 case .tdtCtc110m: modelVersionLabel = "tdt-ctc-110m"
                 case .tdtJa: modelVersionLabel = "tdt-ja"
                 }
@@ -1089,10 +1324,12 @@ enum TranscribeCommand {
             if let vocabPath = args.customVocabPath {
                 let (customVocab, ctcModels) = try await CustomVocabularyContext.loadWithCtcTokens(from: vocabPath)
                 if let unified = engine as? StreamingUnifiedAsrManager {
-                    try await unified.configureVocabularyBoosting(vocabulary: customVocab, ctcModels: ctcModels)
+                    try await unified.configureVocabularyBoosting(
+                        vocabulary: customVocab, ctcModels: ctcModels, thresholds: makeSessionThresholds(args))
                     logger.info("Vocabulary boosting enabled (\(customVocab.terms.count) terms)")
                 } else if let unifiedBatch = engine as? UnifiedAsrManager {
-                    try await unifiedBatch.configureVocabularyBoosting(vocabulary: customVocab, ctcModels: ctcModels)
+                    try await unifiedBatch.configureVocabularyBoosting(
+                        vocabulary: customVocab, ctcModels: ctcModels, thresholds: makeSessionThresholds(args))
                     logger.info("Vocabulary boosting enabled (\(customVocab.terms.count) terms)")
                 } else {
                     logger.warning("--custom-vocab is not supported for \(variant.displayName); ignoring")
@@ -1172,18 +1409,27 @@ enum TranscribeCommand {
                 --streaming                    Use streaming mode with chunk simulation
                 --metadata                     Show confidence, start time, and end time
                 --word-timestamps              Show word-level timestamps in results
-                --encoder-compute-units <u>    Encoder placement: ane (default), gpu, cpu, all
-                --output-json <file>           Save full transcription to JSON
-                --model-version <name>         v2, v3, redux, ultra, phonon2, tdt-ctc-110m, tdt-ja, unified (default: v3)
+                --encoder-compute-units <u>    Encoder placement: ane (default; phonon25: gpu), gpu, cpu, all
+                --output-json <path>           Save full transcription to JSON; a directory when
+                                               --files-from has more than one entry
+                --model-version <name>         v2, v3, redux, ultra, phonon2, phonon25, bark3, bark3-clean, tdt-ctc-110m, tdt-ja, unified, nemotron-unified (default: v3)
+                --unified-language <code>      nemotron-unified language prompt: auto (default), en, de, fr, es, it, pl, ...
+                --unified-precision <p>        unified encoder precision: int8 or fp16 (nemotron-unified default fp16)
                 --model-dir <path>             Repository model cache directory
                 --local-model-dir <path>       Exact compiled model directory; never downloads
                 --encoder-precision <int8|int8-v2|int4> Encoder quantization (default: int8;
                                                int8-v2 = int8-linear rebuild, avoids #760)
-                --language <code>              Language hint (e.g., en, de, fr, es)
+                --language <code>              Script hint (e.g., en, de, fr, es): keeps v3 to the language's
+                                               script; Latin languages decode alike, except fr (#1063)
+                --concurrency <n>              Transcribe n files at once over one set of models
+                                               (default 1). Only meaningful with --files-from.
+                --files-from <file>            Transcribe every path in <file>, one per line
+                                               ('#' comments). One model load for the whole list,
+                                               which is most of the cost for short voice notes.
                 --custom-vocab <file>          Apply vocabulary boosting in batch mode
                 --no-mel-context               Disable 80ms mel-context prepend for long-form batch ASR
-                                               (default: disabled on v3, enabled otherwise)
-                --mel-context                  Force-enable the mel-context prepend (v3 opt-in)
+                                               (default: disabled on v3 and tdt-ja, enabled otherwise)
+                --mel-context                  Force-enable the mel-context prepend (v3/tdt-ja opt-in)
                 --dual-decode-arbitration      Enable v3/no-mel long-form boundary arbitration
                 --no-seam-gap-repair           Skip the post-merge re-decode of chunk-seam gaps (#758)
                 --no-seam-timing-realignment   Keep the left window's timing for seam tokens (pre-fix timings)
@@ -1202,14 +1448,15 @@ enum TranscribeCommand {
                 --vocab-cbw <float>              Context-biasing weight boost (default: auto)
                 --vocab-margin <sec>             CTC frame alignment margin (default: 0.5)
 
-              Short-term over-fire controls (#702, opt-in; default off — these
-              improve precision on SHORT keyword vocabularies at some recall
-              cost on distinctive-name vocabularies):
-                --vocab-short-term-taper-pivot <n>   Reduce boost for terms with < n tokens (e.g. 5)
-                --vocab-spotter-min-sim <0-1>        Min similarity for acoustic single-word rescue (e.g. 0.30)
-                --vocab-spotter-min-sim-multi <0-1>  Min similarity for multi-word rescue (e.g. 0.50)
+              Short-term over-fire controls (#702; these improve precision on
+              SHORT keyword vocabularies at some recall cost on
+              distinctive-name vocabularies):
+                --vocab-short-term-taper-pivot <n>   Reduce boost for terms with < n tokens (e.g. 5; default off)
+                --vocab-spotter-min-sim <0-1>        Min similarity for acoustic one-word rescue (default 0.30; 0 = off)
+                --vocab-spotter-min-sim-multi <0-1>  Min similarity for multi-word rescue (default 0.50; 0 = off)
                 --vocab-disable-spotter-rescue       Turn the acoustic rescue OFF entirely (#724; pre-#634
-                                                     behavior — biggest over-fire reduction for short vocabs)
+                                                     behavior — biggest over-fire reduction for short vocabs;
+                                                     the rescue only runs for vocabularies of <= 10 terms)
 
             PARAKEET VARIANT MODE (--parakeet-variant):
                 --parakeet-variant <variant>     Engine: parakeet-eou-160ms, nemotron-560ms, …

@@ -16,6 +16,21 @@ final class KokoroAneStageBundleNameTests: XCTestCase {
         XCTAssertEqual(KokoroAneStage.prosody.bundleName, "KokoroProsody_v2.mlmodelc")
         XCTAssertEqual(ModelNames.KokoroAne.prosody, "KokoroProsody_v2.mlmodelc")
     }
+
+    func testFp32VocoderIsOptIn() {
+        // The fp16 Vocoder stays the default; `.float32` swaps in v2, which
+        // fixes robotic onsets on SME CPUs (#1135). Other stages are unaffected.
+        XCTAssertEqual(KokoroAneStage.vocoder.bundleName, "KokoroVocoder.mlmodelc")
+        XCTAssertTrue(ModelNames.KokoroAne.requiredCoreMLModels.contains("KokoroVocoder.mlmodelc"))
+        XCTAssertFalse(ModelNames.KokoroAne.requiredCoreMLModels.contains(ModelNames.KokoroAne.vocoderFloat32))
+        XCTAssertEqual(
+            KokoroAneModelStore.bundleName(for: .vocoder, vocoderPrecision: .float16), "KokoroVocoder.mlmodelc")
+        XCTAssertEqual(
+            KokoroAneModelStore.bundleName(for: .vocoder, vocoderPrecision: .float32), "KokoroVocoder_v2.mlmodelc")
+        for stage in KokoroAneStage.allCases where stage != .vocoder {
+            XCTAssertEqual(KokoroAneModelStore.bundleName(for: stage, vocoderPrecision: .float32), stage.bundleName)
+        }
+    }
 }
 
 /// Joining per-chunk results for long text input (#712, #940).
@@ -184,6 +199,24 @@ final class KokoroAneSynthesizerTests: XCTestCase {
         // Audio should not be all-zeros.
         let peak = result.samples.lazy.map { abs($0) }.max() ?? 0
         XCTAssertGreaterThan(peak, 0.001, "Synth produced silence")
+    }
+
+    /// #1201: these sentences come to 48 tokens, where the `KokoroAlignment` graph traps in
+    /// BNNS under `.cpuAndNeuralEngine` (#1172). The legacy chain now copies Alignment natively.
+    func testSynthesizesSentencesOfFortyEightTokens() async throws {
+        try XCTSkipUnless(
+            shouldRunHeavy,
+            "Set FLUIDAUDIO_RUN_KOKOROANE_E2E=1 to run end-to-end Kokoro-ANE synth tests."
+        )
+
+        let manager = KokoroAneManager()
+        for text in [
+            "Your next meeting is the design review at four.", "Lunch with Sam moves to three, so plan ahead.",
+        ] {
+            let result = try await manager.synthesizeDetailed(text: text)
+            XCTAssertEqual(result.encoderTokens, 48, text)
+            XCTAssertFalse(result.samples.isEmpty, text)
+        }
     }
 
     func testSynthesizeProducesWavData() async throws {

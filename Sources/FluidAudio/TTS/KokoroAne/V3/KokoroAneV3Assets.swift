@@ -43,9 +43,14 @@ enum KokoroAneV3Assets {
         let lfs: LFS?
     }
 
-    static func validateVariant(_ variant: KokoroAneVariant) throws {
-        guard [.english, .japanese, .mandarin].contains(variant) else {
-            throw KokoroAneError.inputProcessingFailed("ANE-v3 currently supports English, Japanese and Mandarin")
+    /// The checkpoint whose v3 assets a variant runs on. Spanish and French use the English
+    /// ones, as they share the English bundle in the legacy chain: the v3 manifests ship the
+    /// same packages for every Kokoro-82M v1.0 language (the Japanese one differs only in its
+    /// fixtures), so the two share the English download and cache and bring their own voices.
+    static func assetVariant(_ variant: KokoroAneVariant) -> KokoroAneVariant {
+        switch variant {
+        case .spanish, .french: return .english
+        case .english, .japanese, .mandarin: return variant
         }
     }
 
@@ -70,7 +75,7 @@ enum KokoroAneV3Assets {
 
     static func cacheDirectory(variant: KokoroAneVariant, directory: URL?) throws -> URL {
         let root = try directory ?? TtsCacheDirectory.ensure().appendingPathComponent("Models")
-        return root.appendingPathComponent("kokoro-82m-coreml/ANE-v3/\(revision)/\(language(variant))")
+        return root.appendingPathComponent("kokoro-82m-coreml/ANE-v3/\(revision)/\(language(assetVariant(variant)))")
     }
 
     static func validatePath(_ path: String) throws {
@@ -99,7 +104,71 @@ enum KokoroAneV3Assets {
         data.count == file.bytes && SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined() == file.sha256
     }
 
-    static func selectedFiles(_ manifest: Manifest) throws -> [File] {
+    /// A compiled bundle is load-ready when its directory holds
+    /// `coremldata.bin`. `KokoroAneV3Pipeline` publishes each bundle with a
+    /// single atomic rename, so the marker alone proves the compile landed;
+    /// a `<name>.mlmodelc.<uuid>` staging copy or an empty directory does not.
+    /// (`ModelCache.validateCompiledModelLayout` also checks the program files,
+    /// which a downloaded bundle can be missing.)
+    static func isCompiledBundle(at url: URL) -> Bool {
+        var isDirectory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory), isDirectory.boolValue
+        else { return false }
+        return FileManager.default.fileExists(atPath: url.appendingPathComponent("coremldata.bin").path)
+    }
+
+    /// For a file inside a source package (`fast/KokoroAlbert_32.mlpackage/Manifest.json`,
+    /// `base/KokoroAlbert.mlpackage/Data/...`), the sibling compiled bundle the
+    /// pipeline writes (`<root>/fast/KokoroAlbert_32.mlmodelc`). `nil` for any
+    /// file outside a `.mlpackage`: loose assets, and the published compiled
+    /// bundles (Prosody_v2, Tail_v2, zh Noise_v2) that have no source.
+    static func compiledBundleURL(forSourceFile path: String, root: URL) -> URL? {
+        guard let range = path.range(of: ".mlpackage/") else { return nil }
+        return root.appendingPathComponent(String(path[..<range.lowerBound]) + ".mlmodelc")
+    }
+
+    /// `KokoroAneV3Pipeline` compiles each source `.mlpackage` once and loads
+    /// only the sibling `.mlmodelc` on every later launch; the source is never
+    /// read again. Once that bundle exists, `ensure` skips hashing and
+    /// refetching the source (#1043), which also lets an app delete the
+    /// `.mlpackage` sources after the first load. Deleting the compiled bundle
+    /// instead makes the next load fetch and compile the source again.
+    static func hasCompiledBundle(forSourceFile path: String, root: URL) -> Bool {
+        guard let bundle = compiledBundleURL(forSourceFile: path, root: root) else { return false }
+        return isCompiledBundle(at: bundle)
+    }
+
+    /// Keep `<root>/<relative>` matching its pinned hash: reuse a verified local
+    /// copy, otherwise fetch, verify and write it atomically. Files inside a
+    /// source package whose compiled bundle already exists are skipped.
+    private static func ensureFile(
+        _ relative: String, root: URL,
+        fetch: () async throws -> Data, matches: (Data) -> Bool
+    ) async throws {
+        try Task.checkCancellation()
+        if hasCompiledBundle(forSourceFile: relative, root: root) { return }
+        let target = root.appendingPathComponent(relative)
+        if let cached = try? Data(contentsOf: target, options: .mappedIfSafe), matches(cached) {
+            return
+        }
+        let bytes = try await fetch()
+        guard matches(bytes) else {
+            throw KokoroAneError.downloadFailed("Checksum mismatch: \(relative)")
+        }
+        try FileManager.default.createDirectory(
+            at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try bytes.write(to: target, options: .atomic)
+    }
+
+    /// Assets only the fast vocoder uses: the masked decoder buckets, the
+    /// SourceGenerator package and its native-source parameters. A Metal-free
+    /// routing never loads them (#1103), so it neither fetches nor re-hashes them.
+    static func isFastVocoderFile(_ path: String) -> Bool {
+        path.hasPrefix("decoder/") || path.hasPrefix("fast/KokoroSourceGenerator.mlpackage/")
+            || path == "fast/native-source.json"
+    }
+
+    static func selectedFiles(_ manifest: Manifest, fastVocoder: Bool) throws -> [File] {
         guard manifest.schemaVersion == 1 else { throw KokoroAneError.downloadFailed("Unsupported v3 manifest") }
         for file in manifest.files { try validatePath(file.path) }
         let selected = manifest.files.filter {
@@ -115,66 +184,47 @@ enum KokoroAneV3Assets {
             selected.contains(where: { $0.path == "fast/native-source.json" }),
             packages.allSatisfy({ name in selected.contains(where: { $0.path == name + ".mlpackage/Manifest.json" }) })
         else { throw KokoroAneError.downloadFailed("Incomplete v3 manifest") }
-        return selected
+        return fastVocoder ? selected : selected.filter { !isFastVocoderFile($0.path) }
     }
 
-    static func ensure(variant: KokoroAneVariant, directory: URL?) async throws -> URL {
-        try validateVariant(variant)
+    static func ensure(variant: KokoroAneVariant, directory: URL?, fastVocoder: Bool) async throws -> URL {
+        let assets = assetVariant(variant)
         let root = try cacheDirectory(variant: variant, directory: directory)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         let manifestURL = root.appendingPathComponent("manifest.json")
         let expectedHash: String
-        switch variant {
-        case .english: expectedHash = "445815d58ff6b3df588e154bc2ff72dd3cd1126d48d71d8050f683f1720259b6"
+        switch assets {
+        case .english, .spanish, .french:
+            expectedHash = "445815d58ff6b3df588e154bc2ff72dd3cd1126d48d71d8050f683f1720259b6"
         case .japanese: expectedHash = "588ef27b57d604b66f4b45a13f1ec2d03f42dbf2df64bae09574c586bf3a58db"
         case .mandarin: expectedHash = "b27d67089f99d4de1d965d349a619c04d08acf1a16e917223864ae479c0f9702"
-        case .spanish, .french: throw KokoroAneError.inputProcessingFailed("Unsupported ANE-v3 language")
         }
         var data = (try? Data(contentsOf: manifestURL)) ?? Data()
         if SHA256.hash(data: data).map({ String(format: "%02x", $0) }).joined() != expectedHash {
-            data = try await fetch("\(prefix(variant))/manifest.json", revision: revision)
+            data = try await fetch("\(prefix(assets))/manifest.json", revision: revision)
         }
         guard SHA256.hash(data: data).map({ String(format: "%02x", $0) }).joined() == expectedHash else {
             throw KokoroAneError.downloadFailed("Invalid pinned v3 manifest checksum")
         }
         let manifest = try JSONDecoder().decode(Manifest.self, from: data)
-        guard manifest.language == language(variant), manifest.base.repoId == repository,
+        guard manifest.language == language(assets), manifest.base.repoId == repository,
             manifest.base.revision == baseRevision,
-            manifest.base.directory == (variant == .mandarin ? "ANE-zh" : "ANE"),
+            manifest.base.directory == (assets == .mandarin ? "ANE-zh" : "ANE"),
             Set(manifest.base.models) == originalBaseModels
         else { throw KokoroAneError.downloadFailed("Unexpected v3 checkpoint dependencies") }
-        let files = try selectedFiles(manifest)
-        for file in files {
-            try Task.checkCancellation()
-            let target = root.appendingPathComponent(file.path)
-            if let cached = try? Data(contentsOf: target, options: .mappedIfSafe), matches(cached, file: file) {
-                continue
-            }
-            let bytes = try await fetch("\(prefix(variant))/\(file.path)", revision: revision)
-            guard matches(bytes, file: file) else {
-                throw KokoroAneError.downloadFailed("Checksum mismatch: \(file.path)")
-            }
-            try FileManager.default.createDirectory(
-                at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try bytes.write(to: target, options: .atomic)
+        for file in try selectedFiles(manifest, fastVocoder: fastVocoder) {
+            try await ensureFile(
+                file.path, root: root,
+                fetch: { try await fetch("\(prefix(assets))/\(file.path)", revision: revision) },
+                matches: { matches($0, file: file) })
         }
-        let baseFiles = try await baseIndex(manifest: manifest, root: root)
-        for file in baseFiles {
-            try Task.checkCancellation()
-            let relative = String(file.path.dropFirst(manifest.base.directory.count + 1))
-            let target = root.appendingPathComponent("base/\(relative)")
-            if let cached = try? Data(contentsOf: target, options: .mappedIfSafe), matches(cached, treeFile: file) {
-                continue
-            }
-            let bytes = try await fetch(file.path, revision: baseRevision)
-            guard matches(bytes, treeFile: file) else {
-                throw KokoroAneError.downloadFailed("Checksum mismatch: \(file.path)")
-            }
-            try FileManager.default.createDirectory(
-                at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try bytes.write(to: target, options: .atomic)
+        for file in try await baseIndex(manifest: manifest, root: root) {
+            try await ensureFile(
+                "base/" + String(file.path.dropFirst(manifest.base.directory.count + 1)), root: root,
+                fetch: { try await fetch(file.path, revision: baseRevision) },
+                matches: { matches($0, treeFile: file) })
         }
-        if variant == .english {
+        if assets == .english {
             let file = File(
                 path: "vocab.json", bytes: 1416,
                 sha256: "8d65b0188b77eafc60751dac42bbac7ab5f5685074af44db91d1877b42dc1d7c")
@@ -204,6 +254,22 @@ enum KokoroAneV3Assets {
         return Insecure.SHA1.hash(data: blob).map { String(format: "%02x", $0) }.joined() == file.oid
     }
 
+    /// Folders of the base stages v3 loads. Alignment runs natively (`KokoroAneV3Alignment`,
+    /// #1172), so its graph is neither fetched nor required, and a cache whose sources were
+    /// deleted after compiling starts offline.
+    static func basePackagePrefixes(_ manifest: Manifest) -> [String] {
+        // Adopt the SDK's fp32 prosody and COLA-corrected tail from the same
+        // immutable revision. Their source packages are not published. Mandarin
+        // Noise_v2 also has an incomplete source package, so use its compiled bundle.
+        manifest.base.models.filter { $0 != "KokoroAlignment" }.map { original in
+            let name = original == "KokoroProsody" || original == "KokoroTail" ? original + "_v2" : original
+            let compiled =
+                name == "KokoroProsody_v2" || name == "KokoroTail_v2"
+                || (manifest.base.directory == "ANE-zh" && name == "KokoroNoise_v2")
+            return "\(manifest.base.directory)/\(name).\(compiled ? "mlmodelc" : "mlpackage")/"
+        }
+    }
+
     private static func baseIndex(manifest: Manifest, root: URL) async throws -> [TreeFile] {
         let cache = root.appendingPathComponent("base-index-v3.json")
         let all: [TreeFile]
@@ -231,16 +297,7 @@ enum KokoroAneV3Assets {
             }
             all = items
         }
-        // Adopt the SDK's fp32 prosody and COLA-corrected tail from the same
-        // immutable revision. Their source packages are not published. Mandarin
-        // Noise_v2 also has an incomplete source package, so use its compiled bundle.
-        let prefixes = manifest.base.models.map { original in
-            let name = original == "KokoroProsody" || original == "KokoroTail" ? original + "_v2" : original
-            let compiled =
-                name == "KokoroProsody_v2" || name == "KokoroTail_v2"
-                || (manifest.base.directory == "ANE-zh" && name == "KokoroNoise_v2")
-            return "\(manifest.base.directory)/\(name).\(compiled ? "mlmodelc" : "mlpackage")/"
-        }
+        let prefixes = basePackagePrefixes(manifest)
         let selected = all.filter { item in item.type == "file" && prefixes.contains(where: { item.path.hasPrefix($0) })
         }
         for item in selected { try validatePath(item.path) }
@@ -268,7 +325,8 @@ enum KokoroAneV3Assets {
         case .english: prefixes = ["af_", "am_", "bf_", "bm_"]
         case .japanese: prefixes = ["jf_", "jm_"]
         case .mandarin: prefixes = ["zf_", "zm_"]
-        case .spanish, .french: throw KokoroAneError.invalidVoicePack("Unsupported ANE-v3 language")
+        case .spanish: prefixes = ["ef_", "em_"]
+        case .french: prefixes = ["ff_"]
         }
         guard prefixes.contains(where: voice.hasPrefix),
             voice.utf8.allSatisfy({ (48...57).contains($0) || (97...122).contains($0) || $0 == 95 })
@@ -277,14 +335,14 @@ enum KokoroAneV3Assets {
         }
     }
 
-    static func decodeEnglishVoice(_ json: Data) throws -> Data {
+    static func decodeVoiceRows(_ json: Data) throws -> Data {
         let rows = try JSONDecoder().decode([String: [Float]].self, from: json)
         var output = Data(capacity: 510 * 256 * 4)
         for index in 1...KokoroAneConstants.voicePackRows {
             guard let row = rows[String(index)], row.count == KokoroAneConstants.voicePackCols,
                 row.allSatisfy(\.isFinite)
             else {
-                throw KokoroAneError.invalidVoicePack("Invalid English voice row \(index)")
+                throw KokoroAneError.invalidVoicePack("Invalid voice row \(index)")
             }
             for value in row {
                 var bits = value.bitPattern.littleEndian
@@ -314,17 +372,16 @@ enum KokoroAneV3Assets {
         if let bytes = try? Data(contentsOf: local), validVoiceData(bytes) { return local }
         let folder: String
         switch variant {
-        case .english: folder = "ANE"
+        case .english, .spanish, .french: folder = "ANE"
         case .japanese: folder = "ANE-ja/voices"
         case .mandarin: folder = "ANE-zh/voices"
-        case .spanish, .french: throw KokoroAneError.invalidVoicePack("Unsupported ANE-v3 language")
         }
         let data: Data
-        if variant == .english && voice != variant.defaultVoice {
-            // The original English repository publishes additional voices as
-            // numbered JSON rows 1...510 (row 1 corresponds to phoneme length 1).
+        if assetVariant(variant) == .english && voice != KokoroAneVariant.english.defaultVoice {
+            // The original English repository publishes the other voices, Spanish and French
+            // included, as numbered JSON rows 1...510 (row 1 corresponds to phoneme length 1).
             let json = try await fetch("voices/\(voice).json", revision: baseRevision)
-            data = try decodeEnglishVoice(json)
+            data = try decodeVoiceRows(json)
         } else {
             data = try await fetch("\(folder)/\(voice).bin", revision: baseRevision)
         }

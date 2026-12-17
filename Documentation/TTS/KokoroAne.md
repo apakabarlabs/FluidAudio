@@ -8,22 +8,43 @@ Albert and masked decoder graphs on CPU/ANE, native Accelerate source/STFT
 processing, and a CPU/GPU generator adapted from
 [mattmireles/kokoro-coreml](https://github.com/mattmireles/kokoro-coreml).
 Core ML chooses hardware within each requested compute-unit policy; this
-is not an ANE-only runtime. V3 currently accepts only the default compute
-policy (or `.aneTailGpu`). The v3 route is fixed and includes GPU execution,
-even when the legacy OS-dependent default would select CPU. Spanish and French
-remain supported by `.legacy`; requesting them with `.v3` fails before downloading.
+is not an ANE-only runtime. V3 accepts the default compute policy,
+`.aneTailGpu` or `.aneTailCpu`, and follows the same OS-dependent default as
+the legacy chain: GPU on OS 26 and earlier, Metal-free on OS 27+ (#1103).
+Spanish and French run on the English v3 assets with their own voices and text
+frontends, as they share the English bundle in the legacy chain.
 
 ### Compute routing and measured latency
 
-| Stage | Requested policy |
-| --- | --- |
-| Albert, PostAlbert, Alignment, Prosody, masked decoder | `.cpuAndNeuralEngine` |
-| Fast generator; fallback Noise/Tail | `.cpuAndGPU` |
-| Fallback Vocoder | `.cpuAndNeuralEngine` |
-| Native source/STFT | CPU / Accelerate |
+| Stage | `.aneTailGpu` (default on OS 26 and earlier) | `.aneTailCpu` (default on OS 27+) |
+| --- | --- | --- |
+| Albert, Prosody | `.cpuAndNeuralEngine` | `.cpuAndNeuralEngine` |
+| PostAlbert | `.cpuOnly` | `.cpuOnly` |
+| Alignment | native Swift copy | native Swift copy |
+| Masked decoder, native source/STFT, fast generator | ANE / Accelerate / `.cpuAndGPU` | not downloaded or loaded |
+| Vocoder | `.cpuAndNeuralEngine`, above 200 frames | `.cpuAndNeuralEngine`, every length |
+| Noise, Tail | `.cpuAndGPU`, above 200 frames | `.cpuOnly`, every length |
+
+The fast generator is a dynamic-shape fp32 graph that only pays off on the
+GPU. On a macOS 27.0.1 Mac16,5, v3 aborted inside MPSGraph on its first
+synthesis while the legacy `.aneTailCpu` chain ran (#1103), so OS 27 keeps v3
+off Metal. Without Metal the fast generator would run on CPU at about 4× the
+cost of the base chain, so `.aneTailCpu` uses the Vocoder/Noise/Tail chain at
+every length. Warm model time on M5 Pro / macOS 27.0, English, `af_heart`:
+
+| Audio | `.aneTailGpu` | `.aneTailCpu` | Fast generator forced to CPU |
+| --- | --- | --- | --- |
+| 1.35 s | 19.8 ms | 46.0 ms | 174.7 ms |
+| 3.35 s | 38.8 ms | 97.9 ms | 425.3 ms |
+| 13.05 s (base chain on both) | 691.6 ms | 537.6 ms | n/a |
+
+Twenty Harvard sentences round-trip through Parakeet at 0% WER on both
+routes. Both routes speak at the legacy chain's level, which matches the
+PyTorch reference: the fast generator used to be 1.5x louder (+3.5 dB, #1182). Pass `computeUnits: .aneTailGpu`
+to keep the GPU route on OS 27.
 
 Hybrid does not mean `.all`, and CPU+ANE still allows CPU fallback. Selected
-M5 Pro / macOS 27.0 runs measured 49.45 / 35.85 / 53.97 ms median for the English /
+M5 Pro / macOS 27.0 runs on the `.aneTailGpu` route measured 49.45 / 35.85 / 53.97 ms median for the English /
 Japanese / Mandarin demo inputs, excluding G2P and loading. CPU+ANE throughout
 was 10–13× slower; `.all` and CPU+GPU throughout aborted in the GPU RNN path.
 Those overrides were tested in a local harness, not exposed by the v3 public API.
@@ -55,16 +76,23 @@ The SDK downloads the following immutable release from
 | English | `ANE-v3` | `af_heart` | `af_bella`, `am_adam`, `am_michael` |
 | Japanese | `ANE-v3/ja` | `jf_alpha` | `jf_gongitsune`, `jf_nezumi`, `jm_kumo` |
 | Mandarin | `ANE-v3/zh` | `zf_001` | `zf_002`, `zm_009`, `zm_010` |
+| Spanish | `ANE-v3` (English assets) | `ef_dora` | `em_alex`, `em_santa` |
+| French | `ANE-v3` (English assets) | `ff_siwis` | |
 
 V3 checks the pinned manifest and model-file hashes, fetches its pinned
 seven-stage dependencies, and compiles source `.mlpackage` files on the
 target device. The first load includes downloads and compilation. Later
-loads reuse the downloaded packages and locally compiled models. Its cache
+loads use the locally compiled `.mlmodelc` bundles only: once a stage is
+compiled, its source `.mlpackage` is neither re-hashed nor re-downloaded, so
+an app may delete the `.mlpackage` sources after the first load to roughly
+halve the on-disk footprint (#1043). A compiled bundle that later fails to
+load is discarded: the source is recompiled on the spot, or, if it was
+deleted, fetched and compiled again on the next load. Its cache
 is separate from legacy assets:
-`<Models>/kokoro-82m-coreml/ANE-v3/<release revision>/<en|ja|zh>/`.
-Passing `directory:` overrides the `<Models>` root. Voice packs download
-on demand; English JSON voice rows are converted to the runtime's binary
-layout. The text-frontend assets (English BART G2P + Misaki lexicon cache,
+`<Models>/kokoro-82m-coreml/ANE-v3/<release revision>/<en|ja|zh>/`, with
+Spanish and French in `en/`. Passing `directory:` overrides the `<Models>` root.
+Voice packs download on demand; English, Spanish and French JSON voice rows are
+converted to the runtime's binary layout. The text-frontend assets (English BART G2P + Misaki lexicon cache,
 French CharsiuG2P + lexicon, Spanish lexicon) follow the same root, under
 `<Models>/kokoro/`, so an app that passes `directory:` keeps every
 Kokoro file under it (#1023).
@@ -78,13 +106,14 @@ All downloaded model files are verified against the pinned tree's content hashes
 Albert uses 32/64-token buckets, including boundary tokens, then the dynamic
 Albert model for longer requests. Decoder buckets cover 120/200 acoustic
 frames. Above 200 frames (five seconds of generated audio), synthesis uses
-the original vocoder and tail. The overall input limit remains 510 phonemes;
+the original vocoder and tail; on a Metal-free routing (the OS 27 default)
+every request does. The overall input limit remains 510 phonemes;
 V3 also rejects requests exceeding 2,000 predicted acoustic frames.
-Chunk longer speech upstream to benefit from the fast path.
+On the GPU routing, chunk longer speech upstream to benefit from the fast path.
 
 ```swift
 let result = try await english.synthesizeDetailed(text: "Hello world.")
-print(result.usedFastVocoder) // True only when every chunk used the fast vocoder.
+print(result.usedFastVocoder) // True only when every chunk used the fast vocoder (never on `.aneTailCpu`).
 print(result.timings.nativeSource, result.timings.decoder, result.timings.generator)
 print(result.timings.totalMs) // Sum of timed stages, excluding downloads and text processing.
 ```
@@ -100,11 +129,37 @@ swift run -c release fluidaudiocli tts "こんにちは、世界。" \
   --backend kokoro-ane --kokoro-version v3 --variant ja --output ja.wav
 ```
 
+V3 takes any `KokoroAneComputeUnits` except Prosody on the GPU (`.cpuAndGPU` or
+`.all`), which it rejects because that RNN aborts the process in MPSGraph (see
+[Benchmarks](Benchmarks.md)). Its base stages follow the routing per stage; the
+static Albert and decoder buckets always run on the ANE, and the fast vocoder runs
+only when `tail` is `.cpuAndGPU`. That lets an app move a single
+stage off a failing compute path:
+
+```swift
+var units = KokoroAneComputeUnits.default
+units.prosody = .cpuOnly
+let manager = KokoroAneManager(computeUnits: units, version: .v3)
+```
+
+PostAlbert is `.cpuOnly` in every shipped routing. Under `.cpuAndNeuralEngine` its
+second and later calls at 48 tokens, the graph's default shape, fail (#1155, #1200).
+
+V3 does not run the `KokoroAlignment` graph, so it ignores `alignment`. The graph only
+repeats each token's `d` and `t_en` columns over its predicted frames, and
+`KokoroAneV3Alignment` copies them instead, bit for bit. Under `.cpuAndNeuralEngine`
+the graph trapped in BNNS (`EXC_BREAKPOINT` in `BNNSGraphContextExecute_v2`) whenever
+a chunk had exactly 48 tokens, the graph's default shape: about one English sentence
+in twenty (#1172, M5 on macOS 26.7.2 and 27.2.1).
+
 The bounded real-model integration test is opt-in with
 `FLUIDAUDIO_RUN_KOKORO_V3=1 swift test --filter KokoroAneV3Tests`.
-Set `KOKORO_V3_TEST_CACHE` to override its model cache root. It covers both
-fast decoder sizes, dynamic/long-input fallback, alternate voices, reload,
-English, Mandarin and Japanese text, and explicit phoneme input. Local Apple Silicon
+Set `KOKORO_V3_TEST_CACHE` to override its model cache root. It runs the OS
+default routing; set `KOKORO_V3_TEST_UNITS=aneTailGpu` or `aneTailCpu` to run
+the other one (the GPU route aborts on some macOS 27.0.1 Macs, #1103), or `cpuStages`
+for the OS default with PostAlbert and Alignment on the CPU. It covers
+both fast decoder sizes (GPU routing), dynamic/long-input fallback, alternate voices, reload,
+English, Mandarin, Japanese, Spanish and French text, and explicit phoneme input. Local Apple Silicon
 checks are development evidence. The dedicated workflow builds for iOS devices
 and runs API/frontend tests in an iPhone simulator. Neither simulator tests nor
 compilation validate physical-device ANE/GPU inference or sustained stability.
@@ -114,10 +169,15 @@ confirmed workaround. Physical-device validation remains outstanding for this op
 ## Legacy seven-stage runtime
 
 Splits Kokoro 82M into seven Core ML stages. The legacy default requests
-CPU+ANE for Albert, PostAlbert, Alignment, Prosody and Vocoder. Noise/Tail request
-CPU+GPU on older OS versions and CPU-only on OS 27+. Core ML decides placement;
+CPU+ANE for Albert, Prosody and Vocoder, and CPU-only for PostAlbert (#1200).
+Noise/Tail request CPU+GPU on older OS versions and CPU-only on OS 27+. Core ML decides placement;
 these policies do not imply that every eligible stage runs on ANE. See the
 [historical benchmark results](Benchmarks.md#historical-corpus-benchmark-setup).
+
+Alignment runs as the same native copy as v3, bit for bit with the graph: under
+`.cpuAndNeuralEngine` the `KokoroAlignment` graph trapped in BNNS on 48-token
+chunks (#1172, #1201). The graph is still downloaded and loaded but never run, so
+`alignment` has no effect on synthesis.
 
 Derived from [laishere/kokoro-coreml](https://github.com/laishere/kokoro-coreml),
 used with the author's permission. Conversion lives in
@@ -127,7 +187,7 @@ used with the author's permission. Conversion lives in
 
 | Aspect           | `KokoroAneManager`                              |
 |------------------|-------------------------------------------------|
-| Compute          | Per-stage policies; OS-dependent legacy routing, fixed hybrid v3 routing |
+| Compute          | Per-stage policies; OS-dependent routing (legacy and v3) |
 | Voices           | Variant catalogs (54 en / 103 zh / 5 ja / 3 es / 1 fr) |
 | Input length     | ≤ 510 phoneme characters / utterance             |
 | Custom lexicon   | No                                              |
@@ -242,7 +302,11 @@ dictionary and Cutlet word list (about 115 MB) on first use. IPA bypass
 calls do not download them. Spanish and French fetch `es_lexicon_cache.json`
 (4 MB) / `fr_lexicon_cache.json` (13 MB) from the repo root at
 `initialize()`, next to the English `us_lexicon_cache.json`; French also
-fetches the CharsiuG2P CoreML pair.
+fetches the CharsiuG2P CoreML pair. The English frontend (and StyleTTS2 /
+Inflect, which share the phonemizer) fetches the BART G2P assets from the
+repo root (`G2PEncoder.mlmodelc`, `G2PDecoder.mlmodelc`, `g2p_vocab.json`,
+about 1.5 MB); that download takes only those three items, not the other
+root-level lexicon JSONs, which are fetched per language as above (#1044).
 
 ### Swift
 
@@ -306,6 +370,33 @@ drops a word the G2P fallback cannot resolve, and emits leading punctuation as
 its own group. `inputIds` also omits characters absent from `vocab.json`, so
 its length can be shorter than `phonemes.count + 2`.
 
+### Punctuation pauses
+
+Kokoro's pause at a punctuation mark is the duration it predicts for that
+token; Mandarin `、` and `，` get only 50–125 ms. `setPunctuationPauses`
+replaces it per mark (#1105):
+
+```swift
+let mandarin = KokoroAneManager(variant: .mandarin)
+await mandarin.setPunctuationPauses(["、": .milliseconds(300), "，": .milliseconds(400)])
+let wav = try await mandarin.synthesize(text: "苹果、香蕉、橙子，都很好吃。")
+```
+
+Keys are marks as written. Mandarin keeps `、` and `，` apart although both
+reach the model as `,`; phoneme input and the other languages match the
+marks in the phoneme string, and a mark without its own entry uses the entry
+for the mark the model sees (`","` also covers `，` and `、`). Marks the
+frontend adds (the Mandarin `/` between words) and whitespace are not keys.
+Durations round to the 25 ms acoustic frame and do not scale with `speed`;
+when the pauses make one pass longer than its 2000-frame (50 s) cap, the text
+is split at a pause and rendered in parts. A longer pause is
+rendered as silence: the mark's tokens are stretched and, since stretching
+alone makes Prosody keep predicting voiced F0 (a hum, not a pause), the
+stretched frames get F0 0 and the energy of the utterance edges, keeping one
+predicted frame on each side. A shorter pause trims the predicted one.
+`predictedDurations` reports the rewritten durations. The CLI takes
+`--pause 、=300` (repeatable).
+
 ### Bypass G2P
 
 ```swift
@@ -332,7 +423,7 @@ Japanese:  text → MeCab (unidic-lite) → Cutlet rules → Kokoro IPA → voca
         ┌─────────────────────────────────────────────────────────────────┘
         ▼
   ┌──────────┐  ┌────────────┐  ┌───────────┐
-  │  Albert  │→ │ PostAlbert │→ │ Alignment │      ANE
+  │  Albert  │→ │ PostAlbert │→ │ Alignment │      ANE (Alignment: Swift copy)
   └──────────┘  └────────────┘  └───────────┘
                                        │
         ┌──────────────────────────────┘
@@ -346,8 +437,8 @@ Japanese:  text → MeCab (unidic-lite) → Cutlet rules → Kokoro IPA → voca
 | Stage        | Input               | Output                       | Compute units            |
 |--------------|---------------------|------------------------------|--------------------------|
 | Albert       | input_ids           | albert hidden states         | `cpuAndNeuralEngine`     |
-| PostAlbert   | albert + style_s    | duration + d_en              | `cpuAndNeuralEngine`     |
-| Alignment    | duration            | en (T_a frames)              | `cpuAndNeuralEngine`     |
+| PostAlbert   | albert + style_s    | duration + d_en              | `cpuOnly`                |
+| Alignment    | duration            | en (T_a frames)              | native Swift copy        |
 | Prosody      | en + style_s        | F0, N (fp16)                 | `all`                    |
 | Noise        | F0, N + style_timbre| har, noise (fp32)            | `all`                    |
 | Vocoder      | har, noise + timbre | x_pre (fp16)                 | `cpuAndNeuralEngine`     |
@@ -392,7 +483,9 @@ The Mandarin variant ships a self-contained, network-free Hanzi → Bopomofo
 pipeline modelled on
 [`misaki[zh]`](https://github.com/hexgrad/misaki/blob/main/misaki/zh_frontend.py):
 
-1. **Punctuation normalization** — fullwidth `，。！？；：` collapse to ASCII.
+1. **Punctuation normalization** — fullwidth marks map to the ASCII ones
+   in the vocab with the spaces misaki's `map_punctuation` adds
+   (`，`/`、` → `, `, `。` → `. `, `（` → ` (`, `「` → ` “`).
 2. **Forward maximum match segmentation** — greedy phrase lookup against
    ~411k phrase entries, falls back to per-character single lookup
    (~42k Hanzi).
@@ -403,7 +496,14 @@ pipeline modelled on
    before tone 4, 一-promotion based on the next syllable's tone.
 5. **Bopomofo + tone-digit encoding** — initials/finals split, sibilant
    `i`-fix (`zi/ci/si → ㄭ`, `zhi/chi/shi/ri → 十`), j/q/x + u → ü, then
-   one bopomofo character per part + the tone digit.
+   one bopomofo character per part + the tone digit. Erhua is misaki's `R`
+   before the tone digit (`小孩儿` → `ㄒ要3ㄏㄞR2`).
+6. **Word separators** — `/` between adjacent words, as misaki's
+   `ZHFrontend` writes them after merging `不`/`一` with the next word,
+   reduplications, short third-tone pairs and `儿`
+   (`我们去公园吧？` → `我3ㄇㄣ5/ㄑㄩ4/ㄍ中1元2/ㄅㄚ5?`). Word boundaries come
+   from the segmentation above, not jieba's, so they can differ from
+   misaki's.
 
 Asset footprint (downloaded on first synthesis, cached at
 `<repoDir>/g2p/`):
@@ -412,12 +512,23 @@ Asset footprint (downloaded on first synthesis, cached at
 |-----------------------|--------|-----------------------------------------|
 | `pinyin_phrases.bin`  | 9.5 MB | `kokoro-82m-coreml/ANE-zh/assets/`      |
 | `pinyin_single.bin`   | 480 KB | same                                    |
+| `jieba_hmm_*.bin`     | 3 MB   | same (HMM word segmentation for OOV runs) |
+| `g2pw/g2pw.mlmodelc`  | 152 MB | `kokoro-82m-coreml/ANE-zh/g2pw/` (int8 BERT polyphone classifier) |
+| `g2pw/vocab.txt`, `g2pw/POLYPHONIC_CHARS.txt` | 210 KB | same (`bert-base-chinese` vocab + 3582-char Traditional inventory) |
 
-What the Mandarin G2P intentionally does **not** ship: jieba HMM
-fallback, POS-aware tone sandhi, neural polyphone disambiguation
-(g2pW-style), erhua handling, number/date verbalization. These are all
-viable upgrades — the current pipeline trades them for a zero-network
-~10 MB footprint that handles short conversational text well.
+On top of the dict lookup the pipeline runs jieba-HMM segmentation for
+out-of-vocabulary runs, tone sandhi, erhua folding and g2pW polyphone
+disambiguation. g2pW only fires on single-char dict fallbacks whose
+Hanzi exists in its Traditional inventory (e.g. `行`, `重`, `好`);
+simplified-only polyphones such as `还` / `长` / `发` keep the dict's
+first reading. That inventory is Taiwan-standard, so g2pW may only return
+readings the (mainland) dict lists or their neutral-tone forms; the
+probability of a Taiwan-only reading counts toward the dict's default
+(`和` read hàn becomes hé, `削` xuè becomes xuē). A character whose inventory
+entry lacks the dict's default in every tone keeps the dict's first reading:
+simplification merged it with another word (simplified `吨` "ton" is
+Traditional `噸`; Traditional `吨` reads tún). Every g2pW asset is optional — if the bundle or its text
+files are missing, synthesis continues dict-only.
 
 ## Japanese G2P
 
@@ -586,8 +697,10 @@ The following OS/runtime constraints affect the 7-stage chain:
 | BNNS CPU segfault | `EXC_BAD_ACCESS` in `libBNNS.dylib` (`BNNSGraphContextExecute_v2` → `BnnsCpuInferenceOperation::ExecuteSync`, queue `com.apple.e5rt.concurrentExecutionQueue`) | iOS/macOS **26.4 – 26.5.x** | **Fixed in the 26.6 line.** Verified on M5/macOS 26.6: the #667 repro (repeated synthesis) passes under `cpuOnly` and `allAne`, both of which segfaulted every time on 26.5. |
 | GPU RNN JIT assert | `GPURNNOps.mm: failed assertion 'JIT not supported'` (SIGABRT) | macOS 26.5+, incl. **26.6** (M5-class) | **Still live.** Avoided by the default routing (#671/#677), which keeps RNN-bearing stages off the GPU. Do not route Prosody/Vocoder to `.cpuAndGPU`. |
 | MPSGraph abort (Metal route) | `SIGABRT` in MetalPerformanceShadersGraph while a GPU stage (noise / tail) runs under Core ML | iOS/iPadOS **27.0 through beta 8** (24A5430a), iPad17,2 and iPad16,2 | **Still live.** The default routing on OS 27 (`aneTailCpu`, #849) keeps Metal out of the chain. |
+| MPSGraph abort (v3 GPU route) | `SIGABRT` (`MTLReportFailure` in `GPURegionRuntime::allocateTensorDataForValue`, `ExpandDimsOp` reshape) on the first v3 synthesis, before any audio | macOS **27.0.1** (26A434), Mac16,5, every launch; not seen on M5 Pro / macOS 27.0 | **Avoided by default.** v3 now follows the OS 27 default (`aneTailCpu`) and skips the GPU-only fast generator (#1103). Passing `.aneTailGpu` re-arms it. |
 | BNNS input overread | `SIGSEGV` in `libBNNS` (`BnnsCpuInferenceOperation::ExecuteSync`) inside the Vocoder, or a full-scale (clipped) waveform when the overread does not fault | macOS **27.0**, M5 Pro, deterministic for certain lengths | **Fixed in FluidAudio.** A CPU kernel reads a few bytes past the end of the fp16 `x_source_0` input. That buffer (10,240·T bytes) fills whole 16 KB pages at T = 416, 440, … 584 (every 24 frames), so the overread hits an unmapped page, depending on heap layout. Chain inputs are now allocated with a zeroed one-page tail (`KokoroAneArrays.makeArray`), which turns the overread into a harmless read. Output is otherwise unchanged. |
-| BNNS `vadd_fp16_sme` segfault (Metal-free route) | `SIGSEGV` in `libBNNS` `vadd_fp16_sme_internal` on the OS-27 default route (noise + tail on CPU) | iOS **27.0** (24A5418b), iPhone18,1, ~54 min into a session | **Probably the input overread above; unverified on iOS** (#889). Same shape on macOS 27: an fp16 binary-op kernel under `dispatch_apply`, faulting on a page-aligned address. The rare trigger (a bad frame count plus an unmapped next page) explains the long, variable time to crash. The model, phonemizer and voice packs are not at fault: the same Kokoro-82M v1.0 graph ran 2 h 34 min on ONNX Runtime's CPU provider on the same OS line. `initialize()` keeps the iOS 27 advisory until a device soak confirms the fix. |
+| Robotic onset (fp16 Vocoder on CPU) | First ~1 s of long sentences whispery, no harmonics; deterministic per sentence | SME chips (iPhone 17 Pro/Pro Max, iPhone 18 Pro, M5) on iOS/macOS 27; not M1 Max | **Opt-in fix:** `KokoroAneManager(vocoderPrecision: .float32)` loads `KokoroVocoder_v2` (fp32 compute, #1135). The default fp16 Vocoder on the Core ML CPU path was 25–65% off PyTorch over the first eighth of `x_pre` at 26 of 36 tested lengths; v2 is within 1.3% at all of them. Vocoder time on iPhone 17 Pro Max: 0.53 → 1.49 s for 23.6 s of audio. Legacy runtime only; `.v3` rejects `.float32`. |
+| BNNS `vadd_fp16_sme` segfault (Metal-free route) | `SIGSEGV` in `libBNNS` `vadd_fp16_sme_internal` on the OS-27 default route (noise + tail on CPU) | iOS **27.0** (24A5418b), iPhone18,1, ~54 min into a session | **Probably the input overread above; unverified on iOS 27.0** (#889). A debug build with `FLUIDAUDIO_KOKORO_INPUT_ALLOCATION=guard` ends every input against an unreadable page, so any overread faults on its first call: on iOS 27.2.1 (iPhone18,2) 180 syntheses never faulted, so 27.2 no longer overreads. Same shape on macOS 27: an fp16 binary-op kernel under `dispatch_apply`, faulting on a page-aligned address. The rare trigger (a bad frame count plus an unmapped next page) explains the long, variable time to crash. The model, phonemizer and voice packs are not at fault: the same Kokoro-82M v1.0 graph ran 2 h 34 min on ONNX Runtime's CPU provider on the same OS line. `initialize()` keeps the iOS 27 advisory until a device soak confirms the fix. |
 
 The BNNS segfault cannot be avoided by compute-unit routing — CoreML places
 segments on the BNNS CPU path even under `.cpuOnly` (#587), and on affected
