@@ -24,8 +24,8 @@ struct ParakeetTokenizer {
     }
 
     func encode(_ text: String) throws -> [Int] {
-        guard !text.isEmpty else { return [] }
         let normalized = text.precomposedStringWithCompatibilityMapping.unicodeScalars.compactMap(Self.normalize)
+        guard normalized.contains(where: { $0 != " " }) else { return [] }
         return try String(String.UnicodeScalarView(normalized)).components(separatedBy: " ").flatMap {
             try encodeWord(" " + $0)
         }

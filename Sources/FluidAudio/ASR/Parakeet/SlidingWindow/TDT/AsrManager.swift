@@ -567,19 +567,23 @@ public actor AsrManager {
         expected: ExpectedPhrase? = nil
     ) async throws -> ASRResult {
         try await withTranscriptionProgress { emitter in
-            guard let expected, expected.bonus != 0, !expected.text.allSatisfy(\.isWhitespace) else {
+            let matcher = try expected.flatMap { phrase -> PhraseMatcher? in
+                guard phrase.bonus != 0 else { return nil }
+                let tokenizer = phraseTokenizer ?? ParakeetTokenizer(vocabulary: vocabulary)
+                phraseTokenizer = tokenizer
+                let tokens = try tokenizer.encode(phrase.text)
+                guard !tokens.isEmpty else { return nil }
+                guard modelVersion == .v3 || modelVersion == .ultra, customVocabularyTerms.isEmpty else {
+                    throw ASRError.processingFailed(
+                        "Expected phrases require Parakeet v3 or Ultra without custom vocabulary")
+                }
+                return try PhraseMatcher(tokens: tokens, bonus: phrase.bonus, topK: phrase.topK)
+            }
+            guard let matcher else {
                 return try await transcribeWithState(
                     audioSamples, decoderState: &decoderState, language: language, reuse: reuse?.cache, emitter: emitter
                 )
             }
-            guard modelVersion == .v3 || modelVersion == .ultra, customVocabularyTerms.isEmpty else {
-                throw ASRError.processingFailed(
-                    "Expected phrases require Parakeet v3 or Ultra without custom vocabulary")
-            }
-            let tokenizer = phraseTokenizer ?? ParakeetTokenizer(vocabulary: vocabulary)
-            phraseTokenizer = tokenizer
-            let matcher = try PhraseMatcher(
-                tokens: tokenizer.encode(expected.text), bonus: expected.bonus, topK: expected.topK)
             return try await PhraseMatcher.$initial.withValue(matcher) {
                 try await transcribeWithState(
                     audioSamples, decoderState: &decoderState, language: language, emitter: emitter)

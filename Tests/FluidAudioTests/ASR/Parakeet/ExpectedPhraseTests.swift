@@ -35,6 +35,10 @@ struct ExpectedPhraseTests {
         #expect(try tokenizer.encode("sing") == [6266])
         #expect(try tokenizer.encode("🦊🤷") == [7863, 0])
         #expect(try tokenizer.encode("") == [])
+        #expect(try tokenizer.encode("  ") == [])
+        #expect(try tokenizer.encode("\u{0085}") == [7863, 0])
+        #expect(try tokenizer.encode("▁") == [])
+        #expect(try tokenizer.encode("\u{200B}") == [])
         #expect(try tokenizer.encode("\0s") == [7863, 0, 7870])
         let noScalar = ParakeetTokenizer(vocabulary: [0: "<unk>", 7863: "▁", 1451: "▁x"])
         #expect(try noScalar.encode("x") == [1451])
@@ -84,7 +88,7 @@ struct ExpectedPhraseTests {
         let text = "Lo estoy interpretando como yo quiero, como yo pienso."
         let silent = try await hear(ExpectedPhrase(text: text, bonus: 0, topK: 8))
         #expect(silent.utf8.elementsEqual(plain.utf8))
-        for blank in ["", " \t\n"] {
+        for blank in ["", " \t\n", "▁", "\u{200B}"] {
             let result = try await hear(ExpectedPhrase(text: blank, bonus: 2, topK: 8))
             #expect(result.utf8.elementsEqual(plain.utf8))
         }
