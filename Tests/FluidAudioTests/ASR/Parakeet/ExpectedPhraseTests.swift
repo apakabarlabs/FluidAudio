@@ -4,6 +4,27 @@ import Testing
 @testable import FluidAudio
 
 struct ExpectedPhraseTests {
+    @Test(arguments: [false, true])
+    func spanishFilterPrecedesTheHint(flushing: Bool) throws {
+        let decision = TdtJointDecision(
+            token: 40, probability: 0.6, durationBin: 1, topKIds: [40, 30, 20], topKLogits: [11, 10, 9.7])
+        let matcher = try #require(try PhraseMatcher(tokens: [20], bonus: 0.5, topK: 2))
+        let result = try TdtDecoderV3.selectToken(
+            decision, blankId: 8192, language: .spanish, vocabulary: [40: "Я", 30: "A", 20: "B"],
+            bias: nil, allowed: { _ in true }, matcher: matcher, flushing: flushing)
+        #expect(result.token == 20)
+    }
+
+    @Test(arguments: [false, true])
+    func tiedSpanishReplacementsPreferLowerId(flushing: Bool) throws {
+        let decision = TdtJointDecision(
+            token: 40, probability: 0.6, durationBin: 1, topKIds: [40, 30, 20], topKLogits: [11, 10, 10])
+        let result = try TdtDecoderV3.selectToken(
+            decision, blankId: 8192, language: .spanish, vocabulary: [40: "Я", 30: "A", 20: "B"],
+            bias: nil, allowed: { _ in true }, matcher: nil, flushing: flushing)
+        #expect(result.token == 20)
+    }
+
     @Test func testMergeRankAndWhitespace() throws {
         let tokenizer = ParakeetTokenizer(vocabulary: [
             0: "<unk>", 274: "en", 275: " s", 281: "in", 334: " in", 381: "ing",
@@ -14,6 +35,11 @@ struct ExpectedPhraseTests {
         #expect(try tokenizer.encode("sing") == [6266])
         #expect(try tokenizer.encode("🦊🤷") == [7863, 0])
         #expect(try tokenizer.encode("") == [])
+        #expect(try tokenizer.encode("\0s") == [7863, 0, 7870])
+        let noScalar = ParakeetTokenizer(vocabulary: [0: "<unk>", 7863: "▁", 1451: "▁x"])
+        #expect(try noScalar.encode("x") == [1451])
+        let noMerge = ParakeetTokenizer(vocabulary: [0: "<unk>", 7863: "▁", 7950: "x"])
+        #expect(try noMerge.encode("x") == [7863, 7950])
     }
 
     @Test func testOverlappingWordPrefixesAndRestart() throws {
@@ -58,6 +84,10 @@ struct ExpectedPhraseTests {
         let text = "Lo estoy interpretando como yo quiero, como yo pienso."
         let silent = try await hear(ExpectedPhrase(text: text, bonus: 0, topK: 8))
         #expect(silent.utf8.elementsEqual(plain.utf8))
+        for blank in ["", " \t\n"] {
+            let result = try await hear(ExpectedPhrase(text: blank, bonus: 2, topK: 8))
+            #expect(result.utf8.elementsEqual(plain.utf8))
+        }
         let hinted = try await hear(ExpectedPhrase(text: text, bonus: 2, topK: 8))
         #expect(hinted.count <= max(plain.count, text.count))
         #expect(hinted.lowercased().components(separatedBy: "lo estoy interpretando").count == 2)

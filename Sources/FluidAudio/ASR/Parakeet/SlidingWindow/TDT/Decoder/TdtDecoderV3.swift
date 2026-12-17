@@ -292,33 +292,13 @@ internal struct TdtDecoderV3: Sendable {
             )
 
             // Predict token (what to emit) and duration (how many frames to skip)
-            label = decision.token
-            var score = TdtDurationMapping.clampProbability(decision.probability)
-
-            let blankId = config.tdtConfig.blankId  // 8192 for v3 models
-
-            Self.tokenLanguageFilter(
-                label: &label,
-                score: &score,
-                topKIds: decision.topKIds,
-                topKLogits: decision.topKLogits,
-                language: language,
-                vocabulary: vocabulary,
-                blankId: blankId
-            )
-            if Self.englishBlocklistApplies(to: language),
-                let ids = decision.topKIds, let logits = decision.topKLogits, let vocab = vocabulary
-            {
-                Self.applyEnglishBlocklist(
-                    label: &label, score: &score,
-                    topKIds: ids, topKLogits: logits, vocabulary: vocab, blankId: blankId)
-            }
-            let biasReplacedBlank = Self.applyVocabularyBias(
-                vocabularyBias, label: &label, score: &score, decision: decision, blankId: blankId,
-                allowed: biasAllows)
-
-            try matcher?.select(
-                decision, label: &label, score: &score, blankId: blankId, language: language, vocabulary: vocabulary)
+            let blankId = config.tdtConfig.blankId
+            let first = try Self.selectToken(
+                decision, blankId: blankId, language: language, vocabulary: vocabulary,
+                bias: vocabularyBias, allowed: biasAllows, matcher: matcher, flushing: false)
+            label = first.token
+            var score = first.score
+            let biasReplacedBlank = first.replacedBlank
 
             // Map duration bin to actual frame count
             // durationBins typically = [0,1,2,3,4] meaning skip 0-4 frames
@@ -390,33 +370,12 @@ internal struct TdtDecoderV3: Sendable {
                     needsTopK: needsTopK
                 )
 
-                label = innerDecision.token
-                score = TdtDurationMapping.clampProbability(innerDecision.probability)
-
-                Self.tokenLanguageFilter(
-                    label: &label,
-                    score: &score,
-                    topKIds: innerDecision.topKIds,
-                    topKLogits: innerDecision.topKLogits,
-                    language: language,
-                    vocabulary: vocabulary,
-                    blankId: blankId
-                )
-                if Self.englishBlocklistApplies(to: language),
-                    let ids = innerDecision.topKIds, let logits = innerDecision.topKLogits,
-                    let vocab = vocabulary
-                {
-                    Self.applyEnglishBlocklist(
-                        label: &label, score: &score,
-                        topKIds: ids, topKLogits: logits, vocabulary: vocab, blankId: blankId)
-                }
-                let innerBiasReplacedBlank = Self.applyVocabularyBias(
-                    vocabularyBias, label: &label, score: &score, decision: innerDecision, blankId: blankId,
-                    allowed: biasAllows)
-
-                try matcher?.select(
-                    innerDecision, label: &label, score: &score, blankId: blankId, language: language,
-                    vocabulary: vocabulary)
+                let inner = try Self.selectToken(
+                    innerDecision, blankId: blankId, language: language, vocabulary: vocabulary,
+                    bias: vocabularyBias, allowed: biasAllows, matcher: matcher, flushing: false)
+                label = inner.token
+                score = inner.score
+                let innerBiasReplacedBlank = inner.replacedBlank
 
                 duration = try TdtDurationMapping.mapDurationBin(
                     innerDecision.durationBin, durationBins: config.tdtConfig.durationBins)
@@ -571,18 +530,11 @@ internal struct TdtDecoderV3: Sendable {
                     needsTopK: needsTopK
                 )
 
-                var token = decision.token
-                var score = TdtDurationMapping.clampProbability(decision.probability)
-                // The flush only steers pending tokens; turning a trailing blank into a term
-                // start would add words the audio may not contain.
-                if token != config.tdtConfig.blankId {
-                    _ = Self.applyVocabularyBias(
-                        vocabularyBias, label: &token, score: &score, decision: decision,
-                        blankId: config.tdtConfig.blankId, allowed: biasAllows)
-                }
-                try matcher?.select(
-                    decision, label: &token, score: &score, blankId: config.tdtConfig.blankId,
-                    language: language, vocabulary: vocabulary)
+                let final = try Self.selectToken(
+                    decision, blankId: config.tdtConfig.blankId, language: language, vocabulary: vocabulary,
+                    bias: vocabularyBias, allowed: biasAllows, matcher: matcher, flushing: true)
+                let token = final.token
+                let score = final.score
 
                 // Also get duration for proper timestamp calculation
                 let duration = try TdtDurationMapping.mapDurationBin(
@@ -709,6 +661,32 @@ internal struct TdtDecoderV3: Sendable {
         language == .french
     }
 
+    static func selectToken(
+        _ decision: TdtJointDecision, blankId: Int, language: Language?, vocabulary: [Int: String]?,
+        bias: NemotronVocabularyBias?, allowed: (Int) -> Bool, matcher: PhraseMatcher?, flushing: Bool
+    ) throws -> (token: Int, score: Float, replacedBlank: Bool) {
+        var label = decision.token
+        var score = TdtDurationMapping.clampProbability(decision.probability)
+        tokenLanguageFilter(
+            label: &label, score: &score, topKIds: decision.topKIds, topKLogits: decision.topKLogits,
+            language: language, vocabulary: vocabulary, blankId: blankId)
+        if englishBlocklistApplies(to: language),
+            let ids = decision.topKIds, let logits = decision.topKLogits, let vocabulary
+        {
+            applyEnglishBlocklist(
+                label: &label, score: &score, topKIds: ids, topKLogits: logits,
+                vocabulary: vocabulary, blankId: blankId)
+        }
+        // Turning a trailing blank into a term start would add words the audio may not contain.
+        let replacedBlank =
+            (!flushing || label != blankId)
+            && applyVocabularyBias(
+                bias, label: &label, score: &score, decision: decision, blankId: blankId, allowed: allowed)
+        try matcher?.select(
+            decision, label: &label, score: &score, blankId: blankId, language: language, vocabulary: vocabulary)
+        return (label, score, replacedBlank)
+    }
+
     /// Replace `label`/`score` with the best top-K candidate after the custom-vocabulary
     /// bonus (see `NemotronVocabularyBias.pick`).
     ///
@@ -756,7 +734,7 @@ internal struct TdtDecoderV3: Sendable {
             let logit = topKLogits[i]
             guard id != blankId, !englishBlocklistIds.contains(id) else { continue }
             if let text = vocabulary[id], TokenLanguageFilter.matches(text, script: .latin) {
-                if bestIdx < 0 || logit > bestLogit {
+                if bestIdx < 0 || logit > bestLogit || (logit == bestLogit && id < topKIds[bestIdx]) {
                     bestLogit = logit
                     bestIdx = i
                 }

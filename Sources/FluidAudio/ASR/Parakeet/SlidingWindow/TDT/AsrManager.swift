@@ -567,7 +567,7 @@ public actor AsrManager {
         expected: ExpectedPhrase? = nil
     ) async throws -> ASRResult {
         try await withTranscriptionProgress { emitter in
-            guard let expected, expected.bonus != 0 else {
+            guard let expected, expected.bonus != 0, !expected.text.allSatisfy(\.isWhitespace) else {
                 return try await transcribeWithState(
                     audioSamples, decoderState: &decoderState, language: language, reuse: reuse?.cache, emitter: emitter
                 )

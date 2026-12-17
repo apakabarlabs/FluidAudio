@@ -228,7 +228,7 @@ internal struct TokenLanguageFilter: Sendable {
             guard accepts(tokenText) else { continue }
 
             let logit = topKLogits[idx]
-            if bestIdx < 0 || logit > bestLogit {
+            if bestIdx < 0 || logit > bestLogit || (logit == bestLogit && tokenId < topKIds[bestIdx]) {
                 bestLogit = logit
                 bestIdx = idx
             }
