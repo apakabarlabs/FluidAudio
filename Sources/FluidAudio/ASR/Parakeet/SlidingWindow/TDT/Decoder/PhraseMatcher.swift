@@ -4,20 +4,38 @@ import Foundation
 struct PhraseMatcher: Sendable {
     @TaskLocal static var initial: PhraseMatcher?
 
-    private let tokens: [Int]
-    private let failure: [Int]
+    private var paths: [PhrasePath]
     private let bonus: Float
     private let topK: Int
-    private var position = 0
 
     init?(tokens: [Int], bonus: Float, topK: Int) throws {
+        try self.init(variants: [tokens], bonus: bonus, topK: topK)
+    }
+
+    init?(variants: [[Int]], bonus: Float, topK: Int) throws {
         guard bonus != 0 else { return nil }
-        guard !tokens.isEmpty, bonus.isFinite, bonus > 0, topK > 0 else {
+        guard !variants.isEmpty, !variants.contains(where: \.isEmpty), bonus.isFinite, bonus > 0, topK > 0 else {
             throw ASRError.processingFailed("Invalid expected phrase or scoring parameters")
         }
-        self.tokens = tokens
+        paths = variants.map(PhrasePath.init)
         self.bonus = bonus
         self.topK = topK
+    }
+
+    var next: Int? { paths.lazy.compactMap(\.next).first }
+
+    mutating func accept(_ token: Int) {
+        for index in paths.indices { paths[index].accept(token) }
+    }
+}
+
+private struct PhrasePath: Sendable {
+    private let tokens: [Int]
+    private let failure: [Int]
+    private var position = 0
+
+    init(tokens: [Int]) {
+        self.tokens = tokens
         var links = Array(repeating: 0, count: tokens.count)
         for index in tokens.indices.dropFirst() {
             var length = links[index - 1]
@@ -40,18 +58,19 @@ struct PhraseMatcher: Sendable {
         if next == token { position += 1 }
     }
 
+}
+
+extension PhraseMatcher {
     func select(
         _ decision: TdtJointDecision, label: inout Int, score: inout Float,
         blankId: Int, language: Language?, vocabulary: [Int: String]?
     ) throws {
-        guard let next else { return }
-        guard let ids = decision.topKIds, let logits = decision.topKLogits, ids.count >= topK else {
+        guard next != nil, !paths.contains(where: { $0.next == label }) else { return }
+        guard let ids = decision.topKIds, let logits = decision.topKLogits, ids.count >= topK, logits.count == ids.count
+        else {
             throw ASRError.processingFailed("Expected phrase requires at least \(topK) joint predictions")
         }
-        guard topK > 1, label != blankId, next != blankId, next != label,
-            let target = ids.firstIndex(of: next), let winner = ids.firstIndex(of: label),
-            logits[target].isFinite, logits[winner].isFinite,
-            logits[target] + bonus > logits[winner]
+        guard topK > 1, label != blankId, let winner = ids.firstIndex(of: label), logits[winner].isFinite
         else { return }
         func eligible(_ id: Int) -> Bool {
             guard let language, id != blankId else { return true }
@@ -60,15 +79,29 @@ struct PhraseMatcher: Sendable {
             }
             return !TdtDecoderV3.englishBlocklistApplies(to: language) || !TdtDecoderV3.englishBlocklistIds.contains(id)
         }
-        guard eligible(next) else { return }
-        var ahead = 0
-        for index in ids.indices {
-            let better = logits[index] > logits[target] || (logits[index] == logits[target] && ids[index] < next)
-            guard better, logits[index].isFinite, eligible(ids[index]) else { continue }
-            ahead += 1
-            if ahead >= topK { return }
+        func withinTopK(_ target: Int) -> Bool {
+            var ahead = 0
+            for index in ids.indices {
+                let better =
+                    logits[index] > logits[target]
+                    || (logits[index] == logits[target] && ids[index] < ids[target])
+                guard better, logits[index].isFinite, eligible(ids[index]) else { continue }
+                ahead += 1
+                if ahead >= topK { return false }
+            }
+            return true
         }
-        label = next
+        var best: Int?
+        for path in paths {
+            guard let token = path.next, token != blankId, let target = ids.firstIndex(of: token),
+                logits[target].isFinite, logits[target] + bonus > logits[winner]
+            else { continue }
+            if let best, logits[target] <= logits[best] { continue }
+            guard eligible(token), withinTopK(target) else { continue }
+            best = target
+        }
+        guard let target = best else { return }
+        label = ids[target]
         score = TdtDurationMapping.clampProbability(score * expf(logits[target] - logits[winner]))
     }
 }

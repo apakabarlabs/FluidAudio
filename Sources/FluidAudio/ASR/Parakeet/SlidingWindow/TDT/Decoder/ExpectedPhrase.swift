@@ -2,13 +2,18 @@ import Foundation
 
 /// A per-recording hint for the Parakeet TDT joint decoder.
 public struct ExpectedPhrase: Sendable {
-    public let text: String
+    public let texts: [String]
+    public var text: String { texts.first ?? "" }
     public let bonus: Float
     public let topK: Int
 
-    /// The bonus is in logit units and only applies within the first topK predictions.
     public init(text: String, bonus: Float, topK: Int) {
-        self.text = text
+        self.init(texts: [text], bonus: bonus, topK: topK)
+    }
+
+    /// Variants share one logit bonus within the first topK predictions. Earlier variants win ties.
+    public init(texts: [String], bonus: Float, topK: Int) {
+        self.texts = texts
         self.bonus = bonus
         self.topK = topK
     }

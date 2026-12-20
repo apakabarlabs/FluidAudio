@@ -4,6 +4,53 @@ import Testing
 @testable import FluidAudio
 
 struct ExpectedPhraseTests {
+    @Test func singlePhraseIsOneVariant() {
+        let single = ExpectedPhrase(text: "a||b", bonus: 2, topK: 3)
+        #expect(single.texts == ["a||b"])
+        #expect(single.text == "a||b")
+        #expect(ExpectedPhrase(texts: ["a", "b"], bonus: 2, topK: 3).text == "a")
+        #expect(ExpectedPhrase(texts: [], bonus: 2, topK: 3).text.isEmpty)
+    }
+
+    @Test func variantsCompeteUsingOriginalLogits() throws {
+        let matcher = try #require(try PhraseMatcher(variants: [[30], [20], [40]], bonus: 2, topK: 3))
+        func choose(_ ids: [Int], _ logits: [Float], language: Language? = nil) throws -> (Int, Float) {
+            let decision = TdtJointDecision(
+                token: ids[0], probability: 0.6, durationBin: 1, topKIds: ids, topKLogits: logits)
+            var label = decision.token
+            var score = decision.probability
+            try matcher.select(
+                decision, label: &label, score: &score, blankId: 8192, language: language,
+                vocabulary: [10: "A", 30: "B", 20: "C", 40: "Я"])
+            return (label, score)
+        }
+        let best = try choose([10, 30, 40, 20], [4, 2.5, 3.5, 3])
+        #expect(best.0 == 40)
+        #expect(abs(best.1 - 0.6 * expf(-0.5)) < 0.00001)
+        #expect(try choose([10, 30, 40, 20], [4, 2.5, 3.5, 3], language: .spanish).0 == 20)
+        #expect(try choose([10, 20, 30], [4, 3, 3]).0 == 30)
+        #expect(try choose([10, 50, 20, 30], [4, 4, 3, 3]).0 == 20)
+        #expect(try choose([10, 20, 30], [4, 2, 2]).0 == 10)
+        let unchanged = try choose([40, 20, 30], [4, 3, 3])
+        #expect(unchanged.0 == 40)
+        #expect(unchanged.1 == 0.6)
+    }
+
+    @Test func everyPathConsumesAcceptedTokensIndependently() throws {
+        var matcher = try #require(try PhraseMatcher(variants: [[1, 2], [1, 3, 4], [2, 5]], bonus: 2, topK: 2))
+        for token in [1, 3, 1, 2] { matcher.accept(token) }
+        let decision = TdtJointDecision(
+            token: 10, probability: 0.6, durationBin: 1, topKIds: [10, 5], topKLogits: [4, 3])
+        var label = decision.token
+        var score = decision.probability
+        try matcher.select(decision, label: &label, score: &score, blankId: 8192, language: nil, vocabulary: nil)
+        #expect(label == 5)
+        matcher.accept(label)
+        #expect(matcher.next == 1)
+        for token in [1, 3, 4] { matcher.accept(token) }
+        #expect(matcher.next == nil)
+    }
+
     @Test(arguments: [false, true])
     func spanishFilterPrecedesTheHint(flushing: Bool) throws {
         let decision = TdtJointDecision(
@@ -85,6 +132,10 @@ struct ExpectedPhraseTests {
             ).text
         }
         let plain = try await hear(nil)
+        for texts in [[], [" ", "▁"]] {
+            let unhinted = try await hear(ExpectedPhrase(texts: texts, bonus: 2, topK: 8))
+            #expect(unhinted.utf8.elementsEqual(plain.utf8))
+        }
         let text = "Lo estoy interpretando como yo quiero, como yo pienso."
         let silent = try await hear(ExpectedPhrase(text: text, bonus: 0, topK: 8))
         #expect(silent.utf8.elementsEqual(plain.utf8))
@@ -93,6 +144,8 @@ struct ExpectedPhraseTests {
             #expect(result.utf8.elementsEqual(plain.utf8))
         }
         let hinted = try await hear(ExpectedPhrase(text: text, bonus: 2, topK: 8))
+        let variants = try await hear(ExpectedPhrase(texts: ["", text, text], bonus: 2, topK: 8))
+        #expect(variants.utf8.elementsEqual(hinted.utf8))
         #expect(hinted.count <= max(plain.count, text.count))
         #expect(hinted.lowercased().components(separatedBy: "lo estoy interpretando").count == 2)
         #expect(hinted.lowercased().contains("como yo pienso"))

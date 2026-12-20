@@ -329,7 +329,7 @@ public actor AsrManager {
         initialTimeIndexOverride: Int? = nil
     ) async throws -> TdtHypothesis {
         // Route to appropriate decoder based on model version
-        guard let models = asrModels, let decoder_ = decoderModel, let joint = jointModel else {
+        guard let models = asrModels, let decoderModel, let joint = jointModel else {
             throw ASRError.notInitialized
         }
 
@@ -370,7 +370,7 @@ public actor AsrManager {
                 encoderOutput: encoderOutput,
                 encoderSequenceLength: encoderSequenceLength,
                 actualAudioFrames: actualAudioFrames,
-                decoderModel: decoder_,
+                decoderModel: decoderModel,
                 jointModel: joint,
                 decoderState: &decoderState,
                 contextFrameAdjustment: contextFrameAdjustment,
@@ -389,7 +389,7 @@ public actor AsrManager {
                 encoderOutput: encoderOutput,
                 encoderSequenceLength: encoderSequenceLength,
                 actualAudioFrames: actualAudioFrames,
-                decoderModel: decoder_,
+                decoderModel: decoderModel,
                 jointModel: joint,
                 decoderState: &decoderState,
                 contextFrameAdjustment: contextFrameAdjustment,
@@ -419,7 +419,7 @@ public actor AsrManager {
                 encoderOutput: encoderOutput,
                 encoderSequenceLength: encoderSequenceLength,
                 actualAudioFrames: actualAudioFrames,
-                decoderModel: decoder_,
+                decoderModel: decoderModel,
                 jointModel: joint,
                 decoderState: &decoderState,
                 contextFrameAdjustment: contextFrameAdjustment,
@@ -571,13 +571,13 @@ public actor AsrManager {
                 guard phrase.bonus != 0 else { return nil }
                 let tokenizer = phraseTokenizer ?? ParakeetTokenizer(vocabulary: vocabulary)
                 phraseTokenizer = tokenizer
-                let tokens = try tokenizer.encode(phrase.text)
-                guard !tokens.isEmpty else { return nil }
+                let variants = try phrase.texts.map(tokenizer.encode).filter { !$0.isEmpty }
+                guard !variants.isEmpty else { return nil }
                 guard modelVersion == .v3 || modelVersion == .ultra, customVocabularyTerms.isEmpty else {
                     throw ASRError.processingFailed(
                         "Expected phrases require Parakeet v3 or Ultra without custom vocabulary")
                 }
-                return try PhraseMatcher(tokens: tokens, bonus: phrase.bonus, topK: phrase.topK)
+                return try PhraseMatcher(variants: variants, bonus: phrase.bonus, topK: phrase.topK)
             }
             guard let matcher else {
                 return try await transcribeWithState(
