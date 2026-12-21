@@ -571,13 +571,18 @@ public actor AsrManager {
                 guard phrase.bonus != 0 else { return nil }
                 let tokenizer = phraseTokenizer ?? ParakeetTokenizer(vocabulary: vocabulary)
                 phraseTokenizer = tokenizer
-                let variants = try phrase.texts.map(tokenizer.encode).filter { !$0.isEmpty }
+                guard phrase.masks.isEmpty || phrase.masks.count == phrase.texts.count else {
+                    throw ASRError.processingFailed("Expected one mask per phrase variant")
+                }
+                let variants = try phrase.texts.enumerated().map { index, text in
+                    try tokenizer.encode(text, mask: phrase.masks.isEmpty ? "" : phrase.masks[index])
+                }.filter { !$0.tokens.isEmpty }
                 guard !variants.isEmpty else { return nil }
                 guard modelVersion == .v3 || modelVersion == .ultra, customVocabularyTerms.isEmpty else {
                     throw ASRError.processingFailed(
                         "Expected phrases require Parakeet v3 or Ultra without custom vocabulary")
                 }
-                return try PhraseMatcher(variants: variants, bonus: phrase.bonus, topK: phrase.topK)
+                return try PhraseMatcher(encodings: variants, bonus: phrase.bonus, topK: phrase.topK)
             }
             guard let matcher else {
                 return try await transcribeWithState(

@@ -13,11 +13,19 @@ struct PhraseMatcher: Sendable {
     }
 
     init?(variants: [[Int]], bonus: Float, topK: Int) throws {
+        try self.init(
+            encodings: variants.map { .init(tokens: $0, unboosted: Array(repeating: false, count: $0.count)) },
+            bonus: bonus, topK: topK)
+    }
+
+    init?(encodings: [ParakeetTokenizer.Encoding], bonus: Float, topK: Int) throws {
         guard bonus != 0 else { return nil }
-        guard !variants.isEmpty, !variants.contains(where: \.isEmpty), bonus.isFinite, bonus > 0, topK > 0 else {
+        guard !encodings.isEmpty, encodings.allSatisfy({ !$0.tokens.isEmpty && $0.tokens.count == $0.unboosted.count }),
+            bonus.isFinite, bonus > 0, topK > 0
+        else {
             throw ASRError.processingFailed("Invalid expected phrase or scoring parameters")
         }
-        paths = variants.map(PhrasePath.init)
+        paths = encodings.map(PhrasePath.init)
         self.bonus = bonus
         self.topK = topK
     }
@@ -34,7 +42,12 @@ private struct PhrasePath: Sendable {
     private let failure: [Int]
     private var position = 0
 
-    init(tokens: [Int]) {
+    private let unboosted: [Bool]
+    var candidate: Int? { position < tokens.count && !unboosted[position] ? tokens[position] : nil }
+
+    init(_ encoding: ParakeetTokenizer.Encoding) {
+        let tokens = encoding.tokens
+        unboosted = encoding.unboosted
         self.tokens = tokens
         var links = Array(repeating: 0, count: tokens.count)
         for index in tokens.indices.dropFirst() {
@@ -93,7 +106,7 @@ extension PhraseMatcher {
         }
         var best: Int?
         for path in paths {
-            guard let token = path.next, token != blankId, let target = ids.firstIndex(of: token),
+            guard let token = path.candidate, token != blankId, let target = ids.firstIndex(of: token),
                 logits[target].isFinite, logits[target] + bonus > logits[winner]
             else { continue }
             if let best, logits[target] <= logits[best] { continue }

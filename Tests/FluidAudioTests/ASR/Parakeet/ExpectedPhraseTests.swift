@@ -4,6 +4,42 @@ import Testing
 @testable import FluidAudio
 
 struct ExpectedPhraseTests {
+    @Test func maskFollowsNormalizedScalarsAcrossMerges() throws {
+        let tokenizer = ParakeetTokenizer(
+            vocabulary: [0: "<unk>", 1: "▁", 2: "▁é", 3: "1", 4: "2", 5: "▁d", 6: "o", 7: "s", 8: "do", 9: "▁do"])
+        let result = try tokenizer.encode("e\u{301} １２ dos", mask: "00110111")
+        #expect(result.tokens == [2, 1, 3, 4, 9, 7])
+        #expect(result.unboosted == [false, false, true, true, true, true])
+        let unknown = try tokenizer.encode("🦊🤷", mask: "01")
+        #expect(unknown.tokens == [1, 0])
+        #expect(unknown.unboosted == [false, true])
+        #expect(try tokenizer.encode("12", mask: "1").tokens.isEmpty)
+        #expect(try tokenizer.encode("12", mask: "1x").tokens.isEmpty)
+    }
+
+    @Test func maskedTokenCanAdvanceButCannotOverrideTheWinner() throws {
+        let encodings = [
+            ParakeetTokenizer.Encoding(tokens: [1, 2, 3], unboosted: [false, true, false]),
+            ParakeetTokenizer.Encoding(tokens: [1, 4], unboosted: [false, true]),
+        ]
+        var matcher = try #require(try PhraseMatcher(encodings: encodings, bonus: 3, topK: 5))
+        let decision = TdtJointDecision(
+            token: 0, probability: 0.6, durationBin: 1, topKIds: [0, 1, 2, 3, 4], topKLogits: [5, 4, 4, 4, 4])
+        func selected(_ winner: Int = 0) throws -> Int {
+            var label = winner
+            var score: Float = 0.6
+            try matcher.select(
+                decision, label: &label, score: &score, blankId: 8192, language: nil, vocabulary: nil)
+            return label
+        }
+        #expect(try selected() == 1)
+        matcher.accept(1)
+        #expect(try selected() == 0)
+        #expect(try selected(2) == 2)
+        matcher.accept(2)
+        #expect(try selected() == 3)
+    }
+
     @Test func singlePhraseIsOneVariant() {
         let single = ExpectedPhrase(text: "a||b", bonus: 2, topK: 3)
         #expect(single.texts == ["a||b"])
